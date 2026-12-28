@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>The SDK in a page</title>
+<script type="importmap">
+  {
+    "imports": {
+      "dualeai": "/page.test/dist/index.js",
+      "#wasm": "/page.test/dist/wasm-inline.js",
+      "@dualeai/hpke-http/browser": "/page.test/node_modules/@dualeai/hpke-http/dist/browser.js",
+      "zod": "/page.test/node_modules/zod/index.js"
+    }
+  }
+</script>
+<script type="module">
+  // The platform is on this computer: it reads https://platform.test/… as /platform.test/…
+  const realFetch = fetch;
+  window.fetch = (url, init) => realFetch(String(url).replace("https:/", ""), init);
+
+  async function ask() {
+    const { createSdk } = await import("dualeai");
+    const { z } = await import("zod");
+    const sdk = createSdk({
+      signIn: {
+        getCredential: async () => ({
+          accessToken: "person-access-token",
+          createProof: async (url, method, nonce) => `${method} ${url} ${nonce}`,
+        }),
+      },
+      tenantId: "acme",
+      agentId: "stock-desk",
+      endpoint: "https://platform.test",
+    });
+    const task = await sdk.ask("How many units?", { result: z.object({ units: z.int() }) });
+    const result = await task.result();
+    await sdk.close();
+    return result;
+  }
+
+  const seen = await ask().catch((error) => `${error}\n${error.stack}`);
+  await realFetch("/page.test/seen", { method: "POST", body: JSON.stringify(seen) });
+  window.close();
+</script>

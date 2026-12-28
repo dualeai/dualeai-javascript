@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, test } from "node:test";
+import { inspect } from "node:util";
+import { toStandardJsonSchema } from "@valibot/to-json-schema";
+import * as dualeai from "dualeai";
+import {
+  BusinessError,
+  createSdk,
+  DualeAIConnectionError,
+  ResultValidationError,
+  TaskFailedError,
+  TaskStoppedError,
+} from "dualeai";
+import type { DualeAISDK } from "dualeai";
+import * as v from "valibot";
+import { z } from "zod";
+import { block, completed, LiveTask, timestamp, type TaskEvent } from "./support/live-task.ts";
+import { startPlatform } from "./support/platform.ts";
+import type { Platform } from "./support/platform.ts";
+import { quickSdk, quiet } from "./support/shared.ts";
+
+const TASKS = "/v1/hpke/tasks";
+const TASK = "order-1042";
+
+let platform: Platform;
+let sdk: DualeAISDK;
+beforeEach(async () => {
+  platform = await startPlatform();
+  platform.on("http-bridge", "POST", TASKS, () => ({ status: 202 }));
+  sdk = createSdk({ token: platform.token, endpoint: platform.endpoint, logger: quiet });
+});
+afterEach(async () => {
+  await sdk.close();
+  await platform.stop();
+});
+
+const delta = (sequence: number, text: string, generation = 1): TaskEvent => ({
+  type: "content.delta",
+  delta: text,
+  generation,
+  sequence,
+});
+const reset = (generation: number): TaskEvent => ({ type: "content.reset", generation });
+
+/** What Duale AI holds of the Task, to its end. */
+function holds(...events: TaskEvent[]): void {
+  platform.on("http-bridge", "GET", `${TASKS}/${TASK}`, () => ({ events: events.map(block) }));
+}
+/** The Task while it runs. Once its connection is lost, no other one opens. */
+function running(): LiveTask {
+  const live = new LiveTask();
+  const answers = [live.answer];
+  platform.on("http-bridge", "GET", `${TASKS}/${TASK}`, () => answers.shift() ?? { cut: true });
+  return live;
+}
+async function all(steps: AsyncIterable<string>): Promise<string[]> {
+  const seen: string[] = [];
+  for await (const step of steps) seen.push(step);
+  return seen;
+}
+
+// ---- result()
+
+test("a text comes back as it was written, as many times as it is read", async () => {
+  holds(delta(0, "Hel"), completed("Hello.", null));
+  const task = await sdk.ask("Say hello.", { taskId: TASK });
+  assert.equal(await task.result(), "Hello.");
+  assert.equal(await task.result(), "Hello.");
+  // Another program, or the same one after a restart.
+  assert.equal(await sdk.openTask(TASK).result(), "Hello.");
+});
+
+test("a schema gives an object, a list or a single value", async () => {
+  holds(completed(null, { supplier: "Acme", units: 3 }));
+  const Order = z.object({ supplier: z.string(), units: z.number() });
+  assert.deepEqual(await sdk.openTask(TASK, { result: Order }).result(), { supplier: "Acme", units: 3 });
+  holds(completed(null, { value: ["Acme", "Globex"] }));
+  assert.deepEqual(await sdk.openTask(TASK, { result: z.array(z.string()) }).result(), ["Acme", "Globex"]);
+  holds(completed(null, { value: false }));
+  assert.equal(await sdk.openTask(TASK, { result: z.boolean() }).result(), false);
+});
+
+test("a result that its schema refuses is kept on the error, and nothing prints it", async () => {
+  // Valibot quotes the refused value in its message.
+  const Order = toStandardJsonSchema(v.object({ lines: v.array(v.object({ sku: v.picklist(["sku-1"]) })) }));
+  const result = { lines: [{ sku: "private-value" }] };
+  holds(completed(null, result));
+  await assert.rejects(sdk.openTask(TASK, { result: Order }).result(), (error) => {
+    assert.ok(error instanceof ResultValidationError);
+    assert.equal(error.taskId, TASK);
+    assert.equal(error.retryable, false);
+    assert.deepEqual(error.result, result);
+    const places = error.issues.map(({ path }) => path);
+    assert.deepEqual(places, [["lines", 0, "sku"]]);
+    for (const printed of [error.message, inspect(error), JSON.stringify(error), String(error.stack)]) {
+      assert.doesNotMatch(printed, /private-value/);
+    }
+    return true;
+  });
+});
+
+const failed: TaskEvent = {
+  type: "task.error",
+  timestamp,
+  data: {
+    ...{ title: "LLM Configuration Unavailable", status: 503, detail: "No configured model can process this request." },
+    ...{ error_code: "LLM_CONFIG_UNAVAILABLE", retryable: null, owner_action_required: true },
+    trace_id: "0af7651916cd43dd8448eb211c80319c",
+  },
+};
+function isTheFailure(error: unknown): boolean {
+  assert.ok(error instanceof TaskFailedError);
+  assert.equal(error.taskId, TASK);
+  assert.equal(error.code, "LLM_CONFIG_UNAVAILABLE");
+  assert.equal(error.retryable, false);
+  assert.equal(error.problemDetails?.ownerActionRequired, true);
+  assert.equal(error.traceId, "0af7651916cd43dd8448eb211c80319c");
+  assert.match(error.message, /No configured model can process this request\./);
+  return true;
+}
+test("a Task that failed or stopped throws what happened", async () => {
+  holds(failed);
+  await assert.rejects(sdk.openTask(TASK).result(), isTheFailure);
+
+  holds({ type: "task.stopped", timestamp, cause: "stop_request", reason: "Wrong supplier list" });
+  await assert.rejects(sdk.openTask(TASK).result(), (error) => {
+    assert.ok(error instanceof TaskStoppedError);
+    assert.equal(error.taskId, TASK);
+    assert.equal(error.cause, "stop_request");
+    assert.equal(error.reason, "Wrong supplier list");
+    return true;
+  });
+});
+
+test("each error carries the name that the package gives to its class", () => {
+  const classes = Object.entries<unknown>(dualeai).filter(
+    ([, one]) => typeof one === "function" && one.prototype instanceof Error,
+  );
+  assert.ok(classes.length > 0);
+  for (const [name, one] of classes) assert.equal((one as typeof Error).prototype.name, name);
+});
+
+// ---- streamText()
+
+test("each step is the whole text so far, whatever the order of its pieces", async () => {
+  const live = running();
+  const steps = sdk.openTask(TASK).streamText();
+  const now = async (): Promise<unknown> => (await steps.next()).value;
+
+  live.send(delta(0, "Hel"));
+  assert.equal(await now(), "Hel");
+  // The numbers of the pieces can have holes, and a piece can come after a later one.
+  live.send(delta(4, "world"));
+  assert.equal(await now(), "Helworld");
+  live.send(delta(2, "lo "));
+  assert.equal(await now(), "Hello world");
+  live.send(delta(9, "!"));
+  assert.equal(await now(), "Hello world!");
+
+  // The model starts again: nothing of the first attempt may stay, nor come back.
+  live.send(reset(2));
+  assert.equal(await now(), "");
+  live.send(delta(10, "?", 1));
+  live.send(delta(0, "Good", 2));
+  assert.equal(await now(), "Good");
+  // The Agent can call a Tool while it writes.
+  live.send({ type: "tool.use", timestamp, tool_call_id: "call-1", name: "lookup", input: {}, deadline_at: null });
+  live.send(delta(11, "?", 1));
+  live.send(delta(1, " day", 2));
+  assert.equal(await now(), "Good day");
+  // The start of a third attempt can be lost: its first piece says enough.
+  live.send(delta(1, "Bye", 3));
+  assert.equal(await now(), "Bye");
+
+  live.send(completed("Bye.", null));
+  assert.equal(await now(), "Bye.");
+  assert.equal((await steps.next()).done, true);
+});
+
+test("the last step is the final text, once, even when nothing came before it", async () => {
+  holds(completed("Hello.", null));
+  assert.deepEqual(await all(sdk.openTask(TASK).streamText()), ["Hello."]);
+
+  const live = running();
+  const steps = sdk.openTask(TASK).streamText();
+  live.send(delta(0, "Hello."));
+  assert.deepEqual(await steps.next(), { done: false, value: "Hello." });
+  live.send(completed("Hello.", null));
+  assert.deepEqual(await steps.next(), { done: true, value: undefined });
+});
+
+test("a long text that is there already does not come back piece by piece", async () => {
+  const pieces = Array.from({ length: 5_000 }, (_, index) => `${index} `);
+  holds(...pieces.map((piece, index) => delta(index, piece)), completed(pieces.join(""), null));
+  const steps = await all(sdk.openTask(TASK).streamText());
+  assert.equal(steps.at(-1), pieces.join(""));
+  assert.ok(steps.length < pieces.length / 10, `${steps.length} steps`);
+  // Each step only adds to the one before.
+  assert.ok(steps.every((step, index) => index === 0 || step.startsWith(steps[index - 1] ?? "")));
+});
+
+test("the loop throws as result() does when the Task fails after some text", async () => {
+  const live = running();
+  const steps = sdk.openTask(TASK).streamText();
+  live.send(delta(0, "Hel"));
+  assert.equal((await steps.next()).value, "Hel");
+  live.send(failed);
+  await assert.rejects(steps.next(), isTheFailure);
+});
+
+test("a lost connection throws after some text, and never looks like the end", async () => {
+  const quick = quickSdk(platform, { attempts: 2 });
+  const live = running().write("Hel");
+  const steps = quick.openTask(TASK).streamText();
+  assert.equal((await steps.next()).value, "Hel");
+  live.lose();
+  await assert.rejects(steps.next(), (error) => {
+    assert.ok(error instanceof DualeAIConnectionError);
+    assert.equal(error.taskId, TASK);
+    assert.equal(error.retryable, true);
+    return true;
+  });
+  await quick.close();
+});
+
+test("whoever leaves the loop leaves the Task, which goes on", async () => {
+  const live = running();
+  live.send(delta(0, "Hel"));
+  for await (const step of sdk.openTask(TASK).streamText()) {
+    assert.equal(step, "Hel");
+    break;
+  }
+  await live.left;
+  // This call leaves after everything that the SDK sent before.
+  await assert.rejects(sdk.libraries.list(), BusinessError);
+  const paths = platform.received.map(({ method, path }) => `${method} ${path}`);
+  assert.deepEqual(paths.slice(0, -1), [`GET ${TASKS}/${TASK}`]);
+});
+
+test("a signal ends result(), streamText() and stop() for its own reason", async () => {
+  const reason = new Error("the visitor left");
+  const live = running();
+  const leaving = new AbortController();
+  const steps = sdk.openTask(TASK).streamText({ signal: leaving.signal });
+  live.send(delta(0, "Hel"));
+  await steps.next();
+  const [next, result] = [steps.next(), sdk.openTask(TASK).result({ signal: leaving.signal })];
+  leaving.abort(reason);
+  await assert.rejects(next, (error) => error === reason);
+  await assert.rejects(result, (error) => error === reason);
+  await assert.rejects(sdk.openTask(TASK).stop("Late", { signal: leaving.signal }), (error) => error === reason);
+  await live.left;
+});
+
+test("a Task that gives data has no text to stream", async () => {
+  const task = sdk.openTask(TASK, { result: z.object({ units: z.number() }) });
+  await assert.rejects(task.streamText().next(), { name: "TypeError", message: /result\(\)/ });
+  assert.deepEqual(platform.outer, []);
+});
+
+// ---- stop(), and the handle itself
+
+test("stop() sends the reason, and says when Duale AI took it", async () => {
+  platform.on("http-bridge", "POST", `${TASKS}/${TASK}/stop`, () => ({
+    status: 202,
+    json: { task_id: TASK, accepted_at: "2026-12-27T09:31:02.5Z" },
+  }));
+  assert.deepEqual(await sdk.openTask(TASK).stop("Wrong supplier list"), {
+    taskId: TASK,
+    acceptedAt: new Date(Date.UTC(2026, 11, 27, 9, 31, 2, 500)),
+  });
+  assert.deepEqual(platform.received[0]?.body, { reason: "Wrong supplier list" });
+  platform.on("http-bridge", "POST", `${TASKS}/${TASK}/stop`, () => ({ cut: true }));
+  const quick = quickSdk(platform, { attempts: 1 });
+  await assert.rejects(quick.openTask(TASK).stop("Late"), { name: "DualeAIConnectionError", taskId: TASK });
+});
+
+test("a handle prints as its ID, and is not a promise", async () => {
+  const task = await sdk.ask("Say hello.", { taskId: TASK });
+  assert.equal(JSON.stringify({ task }), `{"task":{"taskId":"${TASK}"}}`);
+  // `await` on a value that has a `then` would wait for something else than the handle.
+  assert.equal("then" in task, false);
+});

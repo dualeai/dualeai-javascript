@@ -1,0 +1,65 @@
+{
+  "name": "dualeai",
+  "version": "0.0.0",
+  "description": "Delegate Tasks to Duale AI from JavaScript and TypeScript, and get checked results",
+  "license": "Apache-2.0",
+  "keywords": [
+    "duale-ai",
+    "ai",
+    "agents",
+    "tasks",
+    "structured-output"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dualeai/dualeai-javascript.git"
+  },
+  "homepage": "https://duale.ai/en/docs/sdk",
+  "bugs": {
+    "url": "https://github.com/dualeai/dualeai-javascript/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    }
+  },
+  "imports": {
+    "#wasm": {
+      "workerd": "./dist/wasm-workerd.js",
+      "default": "./dist/wasm-inline.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@dualeai/hpke-http": "4.0.1",
+    "@standard-schema/spec": "^1.1.0",
+    "zod": "^4.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.5",
+    "@valibot/to-json-schema": "1.8.1",
+    "arktype": "3.0.11",
+    "eslint": "10.17.0",
+    "knip": "6.59.0",
+    "prettier": "3.10.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.77.0",
+    "valibot": "1.6.0"
+  }
+}

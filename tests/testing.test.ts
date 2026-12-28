@@ -1,0 +1,522 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  BusinessError,
+  DualeAIAuthError,
+  DualeAIConnectionError,
+  type DualeAISDK,
+  type JsonSchema,
+  LibraryUploadError,
+  ResultValidationError,
+  TaskFailedError,
+  TaskStoppedError,
+} from "dualeai";
+import { createMockSdk, type MockTask } from "dualeai/testing";
+import { z } from "zod";
+import { startPlatform } from "./support/platform.ts";
+import { problem, quickSdk, timersLeft } from "./support/shared.ts";
+
+const Shipping = z.object({ canShip: z.boolean(), reason: z.string() });
+
+/** The result of one Task, given or thrown. */
+const resultOf = async (agent: (task: MockTask) => unknown) => (await createMockSdk(agent).ask("Work.")).result();
+
+function declareStock(sdk: DualeAISDK, count: (sku: string, taskId: string) => unknown) {
+  sdk.tool(
+    {
+      name: "lookup_stock",
+      description: "Return the units available for one product.",
+      inputSchema: z.object({ sku: z.string() }),
+      timeoutMs: 60_000,
+    },
+    ({ sku }, { taskId }) => count(sku, taskId),
+  );
+}
+
+/** What a customer writes: one Task that calls a Tool, then one that fails. The mock and the platform must agree on it. */
+async function program(given: DualeAISDK) {
+  await using sdk = given;
+  declareStock(sdk, (sku) => ({ sku, available: 8 }));
+  const task = await sdk.ask("Can we ship 12 units of sku-1?", { taskId: "order-1042", result: Shipping });
+  assert.deepEqual(await task.result(), { canShip: false, reason: "8 left" });
+  const other = await sdk.ask("Can we ship 3?", { taskId: "order-1043" });
+  await assert.rejects(other.result(), (error) => {
+    assert.ok(error instanceof TaskFailedError);
+    const { code, retryable, taskId } = error;
+    assert.deepEqual([code, retryable, taskId], ["BILLING_LIMIT_EXCEEDED", false, "order-1043"]);
+    return true;
+  });
+}
+
+describe("one program", () => {
+  it("runs on the mock", () =>
+    program(
+      createMockSdk(async (task) => {
+        if (task.taskId === "order-1043") task.fail("BILLING_LIMIT_EXCEEDED");
+        const { available } = await task.callTool<{ available: number }>("lookup_stock", { sku: "sku-1" });
+        return { canShip: available >= 12, reason: `${available} left` };
+      }),
+    ));
+
+  it("runs through the encrypted connection, on a machine whose clock is more ahead than the call lasts", async () => {
+    const platform = await startPlatform();
+    try {
+      // Duale AI opens a request that comes from at most 30 seconds ahead.
+      platform.clockSkew(20_000);
+      const time = (ms: number) => new Date(Date.now() - 20_000 + ms).toISOString();
+      const event = (id: number, type: string, data: object) =>
+        `id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({ type, timestamp: time(0), ...data })}\n\n`;
+      const answered = Promise.withResolvers<unknown>();
+      platform.on("http-bridge", "POST", /registration$/, () => ({ status: 202 }));
+      platform.on("http-bridge", "POST", "/v1/hpke/tasks", ({ body }) => {
+        if ((body as { type: string }).type === "tool_results") answered.resolve(body);
+        return { status: 202 };
+      });
+      platform.on("http-bridge", "GET", "/v1/hpke/tasks/order-1042", () => ({
+        events: (async function* () {
+          const call = { tool_call_id: "call-a", name: "lookup_stock", input: { sku: "sku-1" } };
+          yield event(1, "tool.use", { ...call, deadline_at: time(5_000) });
+          await answered.promise;
+          const result = { completion: null, validated_data: { canShip: false, reason: "8 left" } };
+          yield event(2, "task.completed", { result });
+        })(),
+      }));
+      const data = { ...problem(429, "BILLING_LIMIT_EXCEEDED", "Reload the wallet."), retryable: false };
+      platform.on("http-bridge", "GET", "/v1/hpke/tasks/order-1043", () => ({
+        events: [event(1, "task.error", { data })],
+      }));
+
+      await program(quickSdk(platform, {}));
+      assert.deepEqual(await answered.promise, {
+        type: "tool_results",
+        task_id: "order-1042",
+        tool_results: [{ type: "success", tool_call_id: "call-a", output: { sku: "sku-1", available: 8 } }],
+      });
+    } finally {
+      await platform.stop();
+    }
+  });
+});
+
+describe("what the function returns", () => {
+  it("is the text of the Task", async () => {
+    assert.equal(await resultOf(() => "Five questions."), "Five questions.");
+  });
+
+  it("goes through the schema of the request: an object, a list, a single value", async () => {
+    const supplier = {
+      type: "object",
+      properties: { supplier: { type: "string" }, days: { type: "number", default: 7 } },
+      required: ["supplier"],
+      additionalProperties: false,
+    };
+    for (const [result, value] of [
+      [Shipping, { canShip: true, reason: "8 left" }],
+      [z.array(z.number()), [1, 2]],
+      [z.number(), 7],
+      [z.string().regex(/^[a-z]+$/i), "ABC"],
+      [supplier, { supplier: "B" }],
+      [{ anyOf: [supplier, { type: "null" }] }, { supplier: "B" }],
+      [{ type: "array", items: { type: "string" } }, ["A", "B"]],
+    ] as [JsonSchema, unknown][]) {
+      const task = await createMockSdk(() => value).ask("Work.", { result });
+      assert.deepEqual(await task.result(), value);
+    }
+  });
+
+  it("travels as JSON, as the answer of a model does", async () => {
+    const sdk = createMockSdk(() => ({ at: new Date(0), nothing: undefined }));
+    const task = await sdk.ask("When?", { result: { type: "object" } });
+    assert.deepEqual(await task.result(), { at: "1970-01-01T00:00:00.000Z" });
+  });
+
+  it("meets the check of the SDK for a rule that JSON Schema cannot say", async () => {
+    const Short = Shipping.refine(({ reason }) => reason.length < 10, { path: ["reason"], error: "Too long" });
+    const value = { canShip: true, reason: "8 units left" };
+    const sdk = createMockSdk(() => value);
+    const task = await sdk.ask("Can we ship?", { taskId: "order-1042", result: Short });
+    await assert.rejects(task.result(), (error) => {
+      assert.ok(error instanceof ResultValidationError);
+      assert.deepEqual(error.issues, [{ path: ["reason"], message: "Too long" }]);
+      assert.deepEqual(error.result, value);
+      assert.equal(error.taskId, "order-1042");
+      return true;
+    });
+    // As the real SDK: only the request says what Duale AI checks.
+    assert.deepEqual(await sdk.openTask("order-1042", { result: { type: "array" } }).result(), value);
+  });
+
+  it("is refused by the schema when it is no object", async () => {
+    const Optional = z.object({ days: z.number().optional() });
+    const task = await createMockSdk(() => "seven").ask("When?", { result: Optional });
+    await assert.rejects(task.result(), ResultValidationError);
+  });
+
+  it("must be there, and must be text when the request asks for text", async () => {
+    await assert.rejects(
+      resultOf(() => undefined),
+      /returned nothing/,
+    );
+    await assert.rejects(
+      resultOf(() => ({ canShip: true })),
+      /return a string/,
+    );
+  });
+});
+
+describe("what the function receives", () => {
+  it("says what the request says", async () => {
+    const seen: MockTask[] = [];
+    const sdk = createMockSdk((task) => {
+      seen.push(task);
+      return "Read.";
+    });
+    const files = [{ data: new Blob(["Clause 1"]), filename: "2026.txt", description: "Proposed contract" }];
+    await (await sdk.ask("Which clauses changed?", { taskId: "contract-1", files })).result();
+    const [task] = seen;
+    assert.equal(task?.taskId, "contract-1");
+    assert.equal(task.parentTaskId, null);
+    assert.equal(task.objective, "Which clauses changed?");
+    assert.deepEqual(task.files, [{ filename: "2026.txt", description: "Proposed contract" }]);
+  });
+
+  it("names the earlier Task after next(), which keeps the schema", async () => {
+    const parents: (string | null)[] = [];
+    const sdk = createMockSdk(({ parentTaskId }) => {
+      parents.push(parentTaskId);
+      return { canShip: parentTaskId !== null, reason: "8 left" };
+    });
+    const first = await sdk.ask("Can we ship 12?", { taskId: "order-1042", result: Shipping });
+    assert.equal((await first.result()).canShip, false);
+    const second = await first.next("And 3?");
+    assert.equal((await second.result()).canShip, true);
+    assert.deepEqual(parents, [null, "order-1042"]);
+  });
+
+  it("writes live text, whole at each step, then the final text", async () => {
+    const read = Promise.withResolvers<undefined>();
+    const sdk = createMockSdk(async (task) => {
+      task.write("Hel");
+      await read.promise;
+      task.write("lo");
+      return "Hello!";
+    });
+    const task = await sdk.ask("Greet.", { streaming: true });
+    const steps: string[] = [];
+    for await (const text of task.streamText()) {
+      steps.push(text);
+      read.resolve(undefined);
+    }
+    assert.equal(steps[0], "Hel");
+    assert.equal(steps.at(-1), "Hello!");
+    assert.ok(steps.every((text) => ["Hel", "Hello", "Hello!"].includes(text)));
+  });
+
+  it("writes live text after next(), as the earlier Task did", async () => {
+    const answer = Promise.withResolvers<string>();
+    const sdk = createMockSdk((task) => {
+      task.write("Hel");
+      return task.parentTaskId === null ? "Hi." : answer.promise;
+    });
+    const first = await sdk.ask("Greet.", { streaming: true });
+    const steps = (await first.next("Again.")).streamText();
+    const step = steps.next();
+    setTimeout(answer.resolve, 50, "Hello!");
+    assert.equal((await step).value, "Hel");
+    await steps.return();
+  });
+
+  it("writes nothing when the request does not ask for live text", async () => {
+    const answer = Promise.withResolvers<string>();
+    const sdk = createMockSdk((task) => {
+      task.write("Hel");
+      return answer.promise;
+    });
+    const firstStep = async (streaming: boolean) => {
+      const task = await sdk.ask("Greet.", { streaming });
+      return (await task.streamText().next()).value;
+    };
+    // Both go at the same pace: what reaches the second one would have reached the first one before.
+    const [silent, live] = [firstStep(false), firstStep(true)];
+    assert.equal(await live, "Hel");
+    answer.resolve("Hello!");
+    assert.equal(await silent, "Hello!");
+  });
+});
+
+describe("how the function ends the Task", () => {
+  it("fails it with a code of Duale AI", async () => {
+    const facts = async (code: string) => {
+      const error: unknown = await resultOf((task) => task.fail(code)).catch((thrown: unknown) => thrown);
+      assert.ok(error instanceof TaskFailedError);
+      return { code: error.code, retryable: error.retryable };
+    };
+    assert.deepEqual(await facts("BILLING_LIMIT_EXCEEDED"), { code: "BILLING_LIMIT_EXCEEDED", retryable: false });
+    assert.deepEqual(await facts("LLM_PROVIDERS_UNAVAILABLE"), { code: "LLM_PROVIDERS_UNAVAILABLE", retryable: true });
+  });
+
+  it("stops it, with a cause and a reason", async () => {
+    await assert.rejects(
+      resultOf((task) => task.stop("wallet_empty", "The wallet is empty")),
+      (error) => {
+        assert.ok(error instanceof TaskStoppedError);
+        assert.equal(error.cause, "wallet_empty");
+        assert.equal(error.reason, "The wallet is empty");
+        return true;
+      },
+    );
+  });
+
+  it("loses the connection for good, even while the SDK serves Tools", async () => {
+    const sdk = createMockSdk((task) => task.disconnect());
+    declareStock(sdk, () => 8);
+    const task = await sdk.ask("Can we ship?", { taskId: "order-1042" });
+    const again = () => sdk.ask("Can we ship?", { taskId: "order-1042" });
+    for (const call of [() => task.result(), again]) {
+      await assert.rejects(call, (error) => {
+        assert.ok(error instanceof DualeAIConnectionError);
+        assert.equal(error.taskId, "order-1042");
+        assert.equal(error.retryable, true);
+        return true;
+      });
+    }
+  });
+
+  it("throws its own error out of the SDK, unchanged", async () => {
+    const fault = new RangeError("The test is wrong");
+    const agent = () => {
+      throw fault;
+    };
+    const same = (error: unknown) => error === fault;
+    await assert.rejects(resultOf(agent), same);
+    const sdk = createMockSdk(async (task) => {
+      task.write("Hel");
+      await Promise.resolve();
+      return agent();
+    });
+    const task = await sdk.ask("Greet.", { streaming: true });
+    await assert.rejects(async () => {
+      for await (const text of task.streamText()) assert.equal(text, "Hel");
+    }, same);
+  });
+
+  it("cannot say what Duale AI never says", async () => {
+    await assert.rejects(
+      resultOf((task) => task.stop("wallet_empty", "")),
+      /never sends[^]*reason/,
+    );
+    await assert.rejects(
+      resultOf((task) => task.fail("NO_SUCH_CODE")),
+      /no error code "NO_SUCH_CODE"/,
+    );
+  });
+});
+
+describe("callTool()", () => {
+  /** What the model would read of one call. */
+  const read = async (input: object, count: Parameters<typeof declareStock>[1]) => {
+    let answer: unknown;
+    const sdk = createMockSdk(async (task) => {
+      answer = await task.callTool("lookup_stock", input).catch((error: unknown) => error);
+      return "Done.";
+    });
+    declareStock(sdk, count);
+    await (await sdk.ask("Look.", { taskId: "order-1042" })).result();
+    return answer;
+  };
+
+  it("runs the declared function, and gives what the model would read", async () => {
+    const calls: string[][] = [];
+    const answer = await read({ sku: "sku-1" }, (sku, taskId) => {
+      calls.push([sku, taskId]);
+      return { available: 8, at: new Date(0) };
+    });
+    assert.deepEqual(calls, [["sku-1", "order-1042"]]);
+    assert.deepEqual(answer, { available: 8, at: "1970-01-01T00:00:00.000Z" });
+  });
+
+  it("throws the text that the model would read when the function fails", async () => {
+    const answer = await read({ sku: "sku-1" }, () => {
+      throw new RangeError("Only 3 units are left", { cause: "a password" });
+    });
+    assert.ok(answer instanceof Error);
+    assert.equal(answer.message, "RangeError: Only 3 units are left");
+  });
+
+  it("checks the input before it calls the function", async () => {
+    const answer = await read({ sku: 1 }, () => assert.fail("The function ran."));
+    assert.ok(answer instanceof Error);
+    assert.match(answer.message, /input: "sku"/);
+  });
+
+  it("refuses a Tool that this SDK does not declare, and names those that it does", async () => {
+    const sdk = createMockSdk((task) => task.callTool("lookup_stocks", {}));
+    declareStock(sdk, () => 8);
+    await assert.rejects((await sdk.ask("Look.")).result(), /"lookup_stocks".*lookup_stock\./);
+  });
+});
+
+describe("the rest of the SDK, in memory", () => {
+  it("starts one Task for one Task ID, even when the request changes", async () => {
+    let runs = 0;
+    const sdk = createMockSdk(({ objective }) => `${++runs}: ${objective}`);
+    await sdk.ask("First.", { taskId: "order-1042" });
+    assert.equal(await (await sdk.ask("Second.", { taskId: "order-1042" })).result(), "1: First.");
+    assert.equal(await sdk.openTask("order-1042").result(), "1: First.");
+  });
+
+  it("waits for a Task that nobody asked for, until the program gives up", async () => {
+    await using sdk = createMockSdk(() => "Done.");
+    const task = sdk.openTask("order-1042");
+    const left = new AbortController();
+    const reason = new Error("The visitor left");
+    const leaves = assert.rejects(task.result({ signal: left.signal }), (error) => error === reason);
+    assert.equal((await task.stop("Wrong list")).taskId, "order-1042");
+    const page = await task.toResponse();
+    assert.equal(page.status, 200);
+    await page.body?.cancel();
+    left.abort(reason);
+    await leaves;
+    const closes = assert.rejects(task.result(), DualeAIConnectionError);
+    await sdk.close();
+    await closes;
+  });
+
+  it("reads a Task that was opened before it was asked for", async () => {
+    const sdk = createMockSdk(() => "Done.");
+    const early = sdk.openTask("order-1042").result();
+    await sdk.ask("Work.", { taskId: "order-1042" });
+    assert.equal(await early, "Done.");
+  });
+
+  it("fails a Task that continues one that nobody asked for", async () => {
+    const sdk = createMockSdk(() => assert.fail("The function ran."));
+    const task = await sdk.openTask("order-1042").next("And then?");
+    await assert.rejects(task.result(), (error) => {
+      assert.ok(error instanceof TaskFailedError);
+      assert.deepEqual([error.code, error.retryable], ["PARENT_TASK_UNAVAILABLE", true]);
+      return true;
+    });
+  });
+
+  it("refuses a request that Duale AI refuses, and names the field", async () => {
+    const task = await createMockSdk(() => "Done.").ask("Go.");
+    await assert.rejects(task.stop(""), (error) => {
+      assert.ok(error instanceof BusinessError);
+      assert.equal(error.code, "VALIDATION_ERROR");
+      assert.match(error.problemDetails?.errors[0]?.field ?? "", /reason$/);
+      return true;
+    });
+  });
+
+  it("stops a Task when the program asks", async () => {
+    const stopped = Promise.withResolvers<undefined>();
+    const after = Promise.withResolvers<unknown>();
+    const sdk = createMockSdk(async (task) => {
+      await stopped.promise;
+      try {
+        task.write("Too late");
+      } catch (error) {
+        after.resolve(error);
+        throw error;
+      }
+      after.resolve(undefined);
+      return "Too late";
+    });
+    const task = await sdk.ask("Work.", { taskId: "order-1042", streaming: true });
+    const accepted = await task.stop("Wrong supplier list");
+    stopped.resolve(undefined);
+    assert.equal(accepted.taskId, "order-1042");
+    await assert.rejects(task.result(), (error) => {
+      assert.ok(error instanceof TaskStoppedError);
+      assert.deepEqual([error.cause, error.reason], ["stop_request", "Wrong supplier list"]);
+      return true;
+    });
+    assert.ok((await after.promise) instanceof Error);
+  });
+
+  it("passes a Task on to a page", async () => {
+    const task = await createMockSdk(() => "Hello!").ask("Greet.");
+    const response = await task.toResponse();
+    assert.equal(response.status, 200);
+    const page = await response.text();
+    assert.match(page, /^data: "Hello!"$/m);
+    assert.match(page, /event: done\ndata: \{"status":"completed"\}\n\n$/);
+  });
+
+  it("keeps Libraries and their documents", async () => {
+    const { libraries } = createMockSdk(() => "Done.");
+    const { id, path } = await libraries.create({ path: "contracts/2026" });
+    assert.equal(path, "contracts/2026");
+    assert.equal((await libraries.create({ path: "contracts/2026" })).id, id);
+    assert.deepEqual((await libraries.update(id, { tags: { year: 2026 } })).tags, { year: 2026 });
+    assert.deepEqual(
+      (await libraries.list()).map((library) => library.path),
+      ["contracts/2026"],
+    );
+
+    // Duale AI gives 100 documents at a time when the program does not say how many.
+    const names = Array.from({ length: 101 }, (_, i) => `${i}.txt`);
+    const files = names.map((filename) => ({ data: new Blob(["a"]), filename, description: `The file ${filename}` }));
+    const receipts = await libraries.upload(id, files);
+    const documents = await Promise.all(receipts.map(({ documentId }) => libraries.waitForDocument(id, documentId)));
+    assert.deepEqual(
+      documents.map(({ filename, description, status, sizeBytes }) => ({ filename, description, status, sizeBytes })),
+      names.map((filename) => ({ filename, description: `The file ${filename}`, status: "ready", sizeBytes: 1 })),
+    );
+    const pageOne = await libraries.listDocuments(id);
+    const pageTwo = await libraries.listDocuments(id, { limit: 500, cursor: pageOne.nextCursor });
+    assert.deepEqual([pageOne.documents.length, pageTwo.documents.length, pageTwo.nextCursor], [100, 1, null]);
+    const listed = [...pageOne.documents, ...pageTwo.documents].map(({ filename }) => filename);
+    assert.deepEqual(listed.sort(), names.sort());
+
+    const documentId = receipts[0]?.documentId ?? "";
+    await libraries.deleteDocument(id, documentId);
+    await libraries.deleteDocument(id, documentId);
+    await assert.rejects(libraries.getDocument(id, documentId), { code: "NOT_FOUND" });
+    assert.equal((await libraries.listDocuments(id)).nextCursor, null);
+    // Only a person can.
+    await assert.rejects(libraries.delete(id), DualeAIAuthError);
+  });
+
+  it("checks the files before it starts a Task", async () => {
+    let started = false;
+    const sdk = createMockSdk(() => {
+      started = true;
+      return "Done.";
+    });
+    await assert.rejects(
+      sdk.ask("Read.", { files: [{ data: new Blob([]), filename: "empty.txt" }] }),
+      (error) => error instanceof LibraryUploadError && error.filename === "empty.txt",
+    );
+    assert.equal(started, false);
+  });
+
+  it("needs no network and no setting, and leaves no timer behind", async () => {
+    const { env } = process;
+    const { fetch } = globalThis;
+    const touched: string[] = [];
+    process.env = new Proxy(env, {
+      get(target, name) {
+        if (String(name).startsWith("DUALEAI")) touched.push(String(name));
+        return target[String(name)];
+      },
+    });
+    globalThis.fetch = (() => touched.push("fetch")) as unknown as typeof fetch;
+    const left = await timersLeft(async () => {
+      const sdk = createMockSdk((task) => task.callTool("lookup_stock", { sku: "sku-1" }));
+      declareStock(sdk, () => "8 left");
+      const files = [{ data: new Blob(["Clause 1"]), filename: "2026.txt" }];
+      assert.equal(await (await sdk.ask("Look.", { files })).result(), "8 left");
+      const lost = createMockSdk((task) => task.disconnect());
+      declareStock(lost, () => 8);
+      await assert.rejects((await lost.ask("Look.")).result(), DualeAIConnectionError);
+      await sdk.close();
+      await lost.close();
+    }).finally(() => {
+      process.env = env;
+      globalThis.fetch = fetch;
+    });
+    assert.deepEqual([touched, left], [[], 0]);
+  });
+});

@@ -1,0 +1,42 @@
+import { DualeAIConnectionError } from "../exceptions.js";
+import type { JsonValue } from "../types.js";
+
+/** The services that take encrypted requests, each by its public path. */
+export type Service = "http-bridge" | "libraries";
+
+export interface OutgoingRequest {
+  readonly method: "GET" | "POST" | "PATCH" | "DELETE";
+  /** With its query, for example `/v1/hpke/tasks`. */
+  readonly path: string;
+  readonly body?: JsonValue | undefined;
+  readonly lastEventId?: string | undefined;
+}
+
+/** Who the credential speaks for. */
+export interface Caller {
+  readonly tenantId: string;
+  readonly agentId: string;
+  /** The path of this Agent's Tasks, for example `/v1/hpke/tasks`. */
+  readonly tasksPath: string;
+}
+
+/** The error of a request that had no answer: sent again later, it can succeed. */
+export function lost(message: string, cause: unknown): DualeAIConnectionError {
+  return new DualeAIConnectionError(message, { retryable: true, cause });
+}
+
+/** What to do about a request that is too large. */
+export const SEND_LESS = 'Send large content as "files", and return less from a Tool.';
+
+/** Everything that leaves the program. The real one encrypts, the one of `dualeai/testing` answers from memory. */
+export interface Transport {
+  /**
+   * Gives the answer of the service, whatever its status. Renews a refused credential once by itself. Throws
+   * `signal.reason` after an abort, else a `DualeAIError`.
+   */
+  send(service: Service, request: (caller: Caller) => OutgoingRequest, signal: AbortSignal): Promise<Response>;
+  /** Sends one part of a file to the address that Duale AI signed. Never quotes that address in an error. */
+  put(url: string, part: Blob, signal: AbortSignal): Promise<Response>;
+  /** The time at Duale AI, which sets the time limit of each Tool call. It can be one second late, never ahead. */
+  now(): number;
+}
