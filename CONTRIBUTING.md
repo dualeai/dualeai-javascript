@@ -58,6 +58,9 @@ A GitHub Release publishes. `git push --tags` does not. The release workflow bui
 archive, stages it on npm, and attaches it with its SBOMs to the Release. A maintainer then
 approves the staged version with a second factor.
 
+`cicd/version.sh` reads the version from the last tag. Give each release its own commit: the
+workflow stops when the script finds another tag than the one of the Release.
+
 ## Writing
 
 No marketing copy or superlatives. State behavior that exists in the current package.

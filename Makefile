@@ -1,3 +1,12 @@
+version:
+	@bash ./cicd/version.sh -g . -c
+
+version-full:
+	@bash ./cicd/version.sh -g . -c -m
+
+version-npm:
+	@bash ./cicd/version.sh -g .
+
 install:
 	npm ci --ignore-scripts
 

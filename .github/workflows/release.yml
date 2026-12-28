@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # version.sh needs tags
 
       # Caching is deliberately OFF in the release path. A poisoned cache entry
       # would be baked into a published, attested artifact, and the attestation
@@ -39,9 +40,16 @@ jobs:
       - name: Install dependencies
         run: make install
 
-      - name: Set the version from the tag
+      - name: Inject version from git tag
+        run: |
+          VERSION=$(make version-npm)
+          echo "Injecting version: $VERSION (full: $(make version-full))"
+          npm version --no-git-tag-version --allow-same-version "$VERSION"
+
+      - name: Check the version against the release
+        # A commit can carry several tags, and npm never takes a version back.
         if: github.event_name == 'release'
-        run: npm version --no-git-tag-version "$GITHUB_REF_NAME"
+        run: test "v$(npm pkg get version | tr -d '"')" = "$GITHUB_REF_NAME"
 
       - name: Build package
         # Not `make test-package`: it installs and runs packages that no lock holds, beside the archive to sign.
