@@ -124,9 +124,13 @@ function resultOf(returned: unknown, format: ResponseFormat | null): BridgeTaskR
   const value = throughJson(returned);
   if (value === undefined) throw new TypeError("The function of createMockSdk() returned nothing: return the result.");
   if (typeof format === "object" && format !== null) {
-    // Duale AI gives an object: the SDK asks for any other result in the field `value`.
-    const { properties } = format.json_schema;
-    const held = isJsonObject(value) ? value : isJsonObject(properties) && "value" in properties ? { value } : null;
+    // Duale AI gives an object: the SDK asks for any other result in the field `value`, alone.
+    const { properties, additionalProperties } = format.json_schema;
+    const only = (object: unknown): boolean => isJsonObject(object) && Object.keys(object).join() === "value";
+    const inValue = only(properties) && additionalProperties === false;
+    // A schema of the test can have this one field too: its object is then whole already.
+    const whole = isJsonObject(value) && !(inValue && !only(value));
+    const held = whole ? value : inValue ? { value } : null;
     // Without an object, the text goes on as it is, and the schema of the request refuses it.
     if (held === null) return { completion: JSON.stringify(value), validated_data: null };
     return { completion: null, validated_data: held as Record<string, never> };
@@ -351,7 +355,8 @@ class MockTransport implements Transport {
     }
     if (first === undefined) {
       if (method === "POST") return Response.json(this.#createLibrary(body), { status: 201 });
-      return Response.json({ libraries: [...this.#libraries.values()].map(({ library }) => library) });
+      // Duale AI gives the newest first.
+      return Response.json({ libraries: [...this.#libraries.values()].map(({ library }) => library).reverse() });
     }
     const held = this.#libraries.get(first);
     if (held === undefined) throw notFound("Library");

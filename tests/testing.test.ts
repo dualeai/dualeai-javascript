@@ -117,6 +117,8 @@ describe("what the function returns", () => {
       [z.string().regex(/^[a-z]+$/i), "ABC"],
       [supplier, { supplier: "B" }],
       [{ anyOf: [supplier, { type: "null" }] }, { supplier: "B" }],
+      [z.object({ value: z.number(), currency: z.string() }).nullable(), { value: 5, currency: "EUR" }],
+      [z.strictObject({ value: z.number().nullable() }), { value: 5 }],
       [{ type: "array", items: { type: "string" } }, ["A", "B"]],
     ] as [JsonSchema, unknown][]) {
       const task = await createMockSdk(() => value).ask("Work.", { result });
@@ -450,9 +452,11 @@ describe("the rest of the SDK, in memory", () => {
     assert.equal(path, "contracts/2026");
     assert.equal((await libraries.create({ path: "contracts/2026" })).id, id);
     assert.deepEqual((await libraries.update(id, { tags: { year: 2026 } })).tags, { year: 2026 });
+    await libraries.create({ path: "contracts/2027" });
+    // As Duale AI: the newest first.
     assert.deepEqual(
       (await libraries.list()).map((library) => library.path),
-      ["contracts/2026"],
+      ["contracts/2027", "contracts/2026"],
     );
 
     // Duale AI gives 100 documents at a time when the program does not say how many.
