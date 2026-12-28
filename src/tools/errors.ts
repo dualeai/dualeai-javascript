@@ -6,8 +6,13 @@ const LONGEST = Number(bridgeBridgeToolResultErrorSchema.shape.message.meta()?.m
 
 function describe(error: unknown): string {
   if (typeof error === "string") return error;
-  // Not `instanceof`: an error made in another realm, such as the one of a test runner, is not one of ours.
-  if (isObject(error) && "message" in error) return Error.prototype.toString.call(error);
+  try {
+    // Not `instanceof`: an error made in another realm, such as the one of a test runner, is not one of ours.
+    if (isObject(error) && "message" in error) return Error.prototype.toString.call(error);
+  } catch {
+    // Its name or its message is no text, or throws when it is read. The model still needs an answer.
+    return "The function threw an error that cannot be read.";
+  }
   return "The function threw something that is not an Error.";
 }
 

@@ -105,6 +105,7 @@ async function start(timing: Partial<Timing> = {}) {
     sdk,
     platform,
     results,
+    logger,
     logged,
     instead,
     /** Each message that came, in order: its path, and what it says. */
@@ -379,6 +380,15 @@ test("a result that JSON would change in silence is refused, with its name", asy
     [{ stock: new Map([["sku-1", 3]]) }, /"stock" cannot be sent as JSON/],
     [{ later: Promise.resolve(3) }, /"later" cannot be sent as JSON/],
     [{ "run\nit": () => 3 }, /"run\\nit" cannot be sent as JSON/],
+    [
+      {
+        get price() {
+          throw new Error("No price");
+        },
+      },
+      /^Error: No price$/,
+    ],
+    [{ toJSON: () => assert.fail("No JSON") }, /No JSON$/],
   ];
   for (const [value, message] of cases) {
     const { result, logged } = await outcome(() => value);
@@ -403,7 +413,13 @@ test("the model reads the name and the message of an error, and the logger gets 
     // The test runner Jest has its own `Error`.
     [runInNewContext('new RangeError("Out of stock")'), "RangeError: Out of stock"],
     [undefined, "The function threw something that is not an Error."],
+    [null, "The function threw something that is not an Error."],
     [{ status: 500, body: "secret" }, "The function threw something that is not an Error."],
+    [{ message: Symbol("secret") }, "The function threw an error that cannot be read."],
+    [
+      Object.defineProperty(new Error(), "message", { get: () => assert.fail("secret") }),
+      "The function threw an error that cannot be read.",
+    ],
   ];
   for (const [value, message] of others) {
     const { result } = await outcome(() => {
@@ -411,6 +427,29 @@ test("the model reads the name and the message of an error, and the logger gets 
     });
     assert.deepEqual(result, { type: "error", tool_call_id: "call-1", message });
   }
+});
+
+test("the model reads an error that the logger cannot write", async (t) => {
+  const duale = await start();
+  const write = duale.logger.error;
+  // Many loggers write JSON, which refuses an error that holds itself, such as the one of an HTTP library.
+  t.mock.method(duale.logger, "error", (message: string, details: object) => {
+    JSON.stringify(details);
+    write(message, details);
+  });
+  duale.sdk.tool(LOOKUP, () => {
+    const error = new Error("No such warehouse");
+    throw Object.assign(error, { request: { error } });
+  });
+  await duale.serve();
+  duale.call({});
+  await until(() => duale.results.length === 1);
+  duale.end();
+  assert.deepEqual(duale.results, [{ type: "error", tool_call_id: "call-1", message: "Error: No such warehouse" }]);
+  assert.deepEqual(
+    duale.logged.map(({ level }) => level),
+    ["error"],
+  );
 });
 
 test("a long error is cut to what the platform accepts, never inside a character", async () => {
@@ -451,22 +490,32 @@ test("signal aborts after timeoutMs, or at the time limit of the call when it co
   }
 });
 
-test("a function that fails after its time limit changes nothing", async () => {
-  const duale = await start();
-  let ended = false;
-  duale.sdk.tool({ ...LOOKUP, timeoutMs: 10 }, async () => {
-    await until(() => duale.results.length === 1);
-    ended = true;
-    throw new Error("too late");
-  });
-  await duale.serve();
-  duale.call({});
-  // A rejection that nobody handles would fail this test.
-  await until(() => ended);
-  duale.end();
-  await until(() => duale.readers() === 0);
-  assert.equal(duale.results.length, 1);
-  assert.equal(duale.logged.length, 1);
+test("a function that fails after its time limit changes nothing for the model, and the logger gets its error", async () => {
+  const late = "TimeoutError: The function gave no answer in time.";
+  for (const [own, logged] of [
+    [new Error("The query was cancelled"), [late, "Error: The query was cancelled"]],
+    // It passes on the reason of `signal`, which the logger has already.
+    [undefined, [late]],
+  ] as const) {
+    const duale = await start();
+    let ended = false;
+    duale.sdk.tool({ ...LOOKUP, timeoutMs: 10 }, async (_input, { signal }) => {
+      await until(() => duale.results.length === 1);
+      ended = true;
+      throw own ?? signal.reason;
+    });
+    await duale.serve();
+    duale.call({});
+    // A rejection that nobody handles would fail this test.
+    await until(() => ended);
+    duale.end();
+    await until(() => duale.readers() === 0);
+    assert.deepEqual(duale.results, [{ type: "error", tool_call_id: "call-1", message: late }]);
+    assert.deepEqual(
+      duale.logged.map(({ level, details }) => [level, String((details as { error?: unknown }).error)]),
+      logged.map((error) => ["error", error]),
+    );
+  }
 });
 
 test("a check that lasts longer than the call does not start the function", async () => {

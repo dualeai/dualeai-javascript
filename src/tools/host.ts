@@ -156,13 +156,27 @@ export function toolHost(context: Context): ToolHost {
       late.abort(new DOMException("The function gave no answer in time.", "TimeoutError"));
     }, leftMs);
     const signal = AbortSignal.any([late.signal, stopping.signal]);
+    const tell = (message: string, error: unknown): void => {
+      const details = { tool: use.name, taskId, toolCallId };
+      try {
+        log.error(message, { ...details, error });
+      } catch (refusal) {
+        // Such as a logger that writes JSON, for an error that holds itself. The model still needs an answer.
+        log.error(`${message}, and the logger refused its error`, { ...details, error: refusal });
+      }
+    };
+    const run = tool.run(use.input, { signal, taskId, toolCallId });
     let result: ToolResult;
     try {
-      const value = await abortable(tool.run(use.input, { signal, taskId, toolCallId }), signal);
+      const value = await abortable(run, signal);
       result = { type: "success", tool_call_id: toolCallId, output: toolSuccessOutput(value) };
     } catch (error) {
-      log.error("A Tool call failed", { tool: use.name, taskId, toolCallId, error });
+      tell("A Tool call failed", error);
       result = { type: "error", tool_call_id: toolCallId, message: formatToolError(error) };
+      // A function that was given up can still fail, such as when `signal` ended its query: its own error says why.
+      run.catch((later: unknown) => {
+        if (later !== error) tell("A function failed after its Tool call had ended", later);
+      });
     } finally {
       clearTimeout(timer);
     }
