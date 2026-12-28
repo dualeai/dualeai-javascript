@@ -7,6 +7,7 @@ import {
   FetchTransportError,
   InitializationError,
   initialize,
+  RESPONSE_MEDIA_TYPE,
 } from "@dualeai/hpke-http/browser";
 import type { DiscoveredKeyLease } from "@dualeai/hpke-http/browser";
 import wasm from "#wasm";
@@ -39,8 +40,9 @@ export function httpTransport(config: Config): Transport {
     const response = await platformFetch(input, init);
     if (init?.method !== "POST") return response;
     const gapMs = Date.parse(response.headers.get("date") ?? "") - Date.now();
+    // Only an encrypted answer comes from Duale AI for sure: a proxy that answers in its place has a clock of its own.
     // The header has whole seconds: this time can be one second late, never ahead. A page cannot read it.
-    clockGapMs = Number.isNaN(gapMs) ? 0 : gapMs;
+    if (response.headers.get("content-type") === RESPONSE_MEDIA_TYPE && !Number.isNaN(gapMs)) clockGapMs = gapMs;
     if (response.status === 200) return response;
     if (response.status === 400) {
       throw new UnopenedRequestError("Duale AI could not open an encrypted request.", { retryable: true });

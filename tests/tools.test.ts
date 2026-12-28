@@ -505,6 +505,32 @@ test("a machine whose clock is wrong runs the calls that are in time, and no oth
   }
 });
 
+test("a proxy whose clock is wrong makes no call look late", async () => {
+  const headers = { date: new Date(Date.now() + 3_600_000).toUTCString(), "content-type": "text/html" };
+  // A gateway that fails, and a page in the place of the answer, such as the one of a hotel network.
+  for (const status of [502, 200]) {
+    const duale = await start();
+    const started: string[] = [];
+    duale.sdk.tool(LOOKUP, (_input, { toolCallId }) => void started.push(toolCallId));
+    await duale.serve();
+    await until(() => duale.readers() === 1);
+    let answers = 0;
+    duale.platform.intercept(() => {
+      answers += 1;
+      return { status, headers, body: "<p>Not Duale AI</p>" };
+    });
+    duale.call({ id: "first" });
+    // The result of the first call is sent again: the SDK has read the answer of the proxy.
+    await until(() => answers > 1);
+    duale.call({ id: "second" });
+    await until(() => started.length === 2);
+    duale.platform.intercept(() => undefined);
+    await until(() => duale.results.length === 2);
+    duale.end();
+    assert.deepEqual(started, ["first", "second"]);
+  }
+});
+
 // Repeats, restarts and lost connections
 
 test("a call that comes twice runs once: while it runs, after its end, and when its Task is served again", async () => {
