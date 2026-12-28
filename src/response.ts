@@ -112,8 +112,9 @@ function routingWire(routing: RoutingPolicy | undefined): RoutingPolicyWire {
     target_permissiveness: routing?.targetPermissiveness,
     cost_sensitivity: routing?.costSensitivity,
     speed_preference: routing?.speedPreference,
-    required_capabilities: routing?.requiredCapabilities?.slice(),
-    preferred_capabilities: routing?.preferredCapabilities?.slice(),
+    // A `null`, which the types refuse, stays one: the request is refused, where leaving it out would say nothing.
+    required_capabilities: routing?.requiredCapabilities && [...routing.requiredCapabilities],
+    preferred_capabilities: routing?.preferredCapabilities && [...routing.preferredCapabilities],
   };
   checkOptions('"routing"', routing, Object.keys(wire).map(optionOf));
   return wire;

@@ -314,6 +314,7 @@ test("a wrong file is a TypeError that says what to write", async () => {
       [{ path: "2025.pdf" }, /only fromPath\("…"\) reads the disk/],
       [new Blob(["a"]), /has no name: give \{ data, filename \}/],
       [{ data: new Blob(["a"]) }, /no filename/],
+      [{ data: new Blob(["a"]), filename: "x".repeat(501) }, /filename.*500 characters/],
       [{ data: "a", filename: "a.txt" }, /files\[1\]\.data is not a Blob or a Uint8Array/],
       [{ data: new Blob(["a"]), filename: "a.txt", name: "b" }, /name/],
       [{ data: new Blob(["a"]), filename: "a.txt", description: 3 }, /description/],

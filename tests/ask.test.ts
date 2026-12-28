@@ -310,6 +310,7 @@ test("a value that Duale AI refuses is refused before the files leave, with what
     ["x", { priority: "private" }, /"priority".* fast/],
     ["x", { routing: { targetAccuracy: 85 } }, /"routing\.targetAccuracy"/],
     ["x", { routing: { requiredCapabilities: ["private"] } }, /"routing\.requiredCapabilities\.0".* math,/],
+    ["x", { routing: { preferredCapabilities: null } }, /"routing\.preferredCapabilities"/],
     ["x", { result: { type: "number", multipleOf: 85e18 } }, /"result".* whole number .*9007199254740991/],
     ["x", { streaming: "private" }, /"streaming".*boolean/],
   ];

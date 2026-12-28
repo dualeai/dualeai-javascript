@@ -12,6 +12,7 @@ import type {
   PublicIndexedDocument,
 } from "./models/library.types.js";
 import {
+  libraryLibraryDocumentCreateRequestSchema,
   libraryLibraryDocumentCreateResponseSchema,
   libraryLibraryDocumentPageSchema,
   libraryLibraryDocumentUploadResponseSchema,
@@ -219,6 +220,9 @@ function nameFile(
 function nameOf(path: unknown, where: string): string {
   const name = typeof path === "string" ? path.split(/[\\/]/).findLast((part) => part !== "") : undefined;
   if (name === undefined) throw new TypeError(`${where} has no filename.`);
+  const { error } = libraryLibraryDocumentCreateRequestSchema.shape.filename.safeParse(name);
+  if (error !== undefined)
+    throw new TypeError(`The filename of ${where} is refused: ${error.issues[0]?.message ?? ""}`);
   return name;
 }
 
