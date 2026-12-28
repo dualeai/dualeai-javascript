@@ -210,7 +210,7 @@ function nameFile(
     throw new TypeError(`${where}.data is not a Blob or a Uint8Array.`);
   }
   checkDescription(description, where);
-  // The public type refuses bytes in shared memory, which another thread could change.
+  // A `Blob` copies the bytes: what the program does with them later changes nothing here.
   const source = data instanceof Blob ? data : new Blob([data as ArrayBufferView<ArrayBuffer>]);
   return { filename: nameOf(filename, where), description, source };
 }

@@ -118,6 +118,10 @@ export async function everyOption(person: { id: string }, order: { id: string })
     files: [fromPath("2025.pdf", "Contract in force"), { data: new Uint8Array(3), filename: "note.txt" }],
   });
 }
+/** A web framework gives the file of a form as a `Buffer`, whose type does not say where its bytes are. */
+export async function fileOfAForm(file: { buffer: Buffer; originalname: string }): Promise<void> {
+  await sdk.ask("x", { files: [{ data: file.buffer, filename: file.originalname }] });
+}
 /** Passing on a value that may be missing is ordinary code. */
 export async function missingValues(maybe: {
   id: string | undefined;

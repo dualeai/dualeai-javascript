@@ -124,7 +124,7 @@ export type FileInput =
   | File
   | FilePath
   | {
-      readonly data: Blob | Uint8Array<ArrayBuffer>;
+      readonly data: Blob | Uint8Array;
       readonly filename: string;
       /** What the file is, for the Agent to read. */
       readonly description?: string | undefined;
