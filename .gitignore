@@ -1,0 +1,11 @@
+node_modules/
+dist/
+
+# What the commands of examples/README.md leave
+.wrangler/
+/index.mjs
+
+.env
+.env.*
+.DS_Store
+.vscode/

@@ -1,0 +1,6 @@
+{
+  "entry": ["scripts/*.mjs", "tests/*.ts", "examples/**/*.ts"],
+  "ignore": ["src/models/**"],
+  // Only the Makefile runs it.
+  "ignoreDependencies": ["prettier"],
+}

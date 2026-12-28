@@ -1,0 +1,369 @@
+// A platform on this computer: it issues credentials and opens each encrypted request as Duale AI does.
+import { createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { initialize, ProtocolError, REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE, Server } from "@dualeai/hpke-http/browser";
+import type { Service } from "../../dist/events/transport.js";
+import { platformTokenPlatformTokenIssueRequestSchema } from "../../dist/models/platform-token.zod.js";
+import { problem } from "./shared.ts";
+
+/** One request that the platform opened. */
+export interface Received {
+  readonly service: Service;
+  readonly method: string;
+  /** With its query. */
+  readonly path: string;
+  readonly headers: Readonly<Record<string, string>>;
+  /** Read from JSON. Undefined when the request has no body. */
+  readonly body: unknown;
+  /** Whom its credential speaks for, such as `agent:stock-desk`. */
+  readonly identity: string;
+}
+export type Answer =
+  | { status: number; json?: unknown; headers?: Record<string, string> }
+  /** Each string is one whole block, such as `id: 1\ndata: {}\n\n`. An iterable that throws cuts the connection. */
+  | { events: AsyncIterable<string> | Iterable<string> }
+  /** The connection is lost after the request arrived. */
+  | { cut: true };
+
+/** One HTTP request as anybody on the way sees it: an exchange, a key, an encrypted request, or a part of a file. */
+export interface OuterRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: Uint8Array;
+}
+export type OuterAnswer =
+  | { readonly status: number; readonly headers?: Record<string, string>; readonly body?: string }
+  /** The connection is lost after the request arrived. */
+  | { readonly cut: true };
+
+type Interceptor = (request: OuterRequest) => OuterAnswer | undefined | Promise<OuterAnswer | undefined>;
+
+export interface Platform {
+  readonly endpoint: "https://platform.test";
+  /** Where it listens: it reads `<address>/<host>/<path>` as `https://<host>/<path>`. A browser asks there. */
+  readonly address: string;
+  /** The API token of the Agent `stock-desk`. No other platform accepts it. */
+  readonly token: string;
+  /** The API token of any other Agent of the same Tenant. */
+  tokenOf(agentId: string): string;
+  /** Each opened request, in order. */
+  readonly received: Received[];
+  /** Each HTTP request, in order. `https://storage.test` is the file storage: it takes every `PUT`. */
+  readonly outer: OuterRequest[];
+  /** A string is the path without its query, a pattern reads all of it. The last answer given for a path wins. */
+  on(
+    service: Service,
+    method: string,
+    path: string | RegExp,
+    answer: (request: Received) => Answer | Promise<Answer>,
+  ): void;
+  /** Answers in the place of the platform, as a proxy on the way would, each time that `answer` gives something. */
+  intercept(answer: Interceptor): void;
+  /** Forgets every credential issued so far. The API token still gives a new one. */
+  revoke(): void;
+  /** Every service changes its key, and forgets the earlier one at once. */
+  rotateKey(): void;
+  /** How far the clock of this computer is ahead of the one of the platform. Negative: behind. */
+  clockSkew(ms: number): void;
+  stop(): Promise<void>;
+}
+
+const TENANT = "acme";
+const NONCE = "nonce-1";
+/** What a test gives as `accessToken` for a person. The proof that goes with it is `<method> <url> <nonce>`. */
+export const ACCESS_TOKEN = "person-access-token";
+const SERVICES: readonly Service[] = ["http-bridge", "libraries"];
+const encoder = new TextEncoder();
+
+function keyPair(): { privateKey: Uint8Array; publicKey: Uint8Array } {
+  const { d, x } = generateKeyPairSync("x25519").privateKey.export({ format: "jwk" });
+  if (d === undefined || x === undefined) throw new Error("no X25519 key");
+  return { privateKey: Buffer.from(d, "base64url"), publicKey: Buffer.from(x, "base64url") };
+}
+
+/** An address where nobody listens. */
+export async function nowhere(): Promise<string> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  await new Promise((resolve) => server.close(resolve));
+  return `https://127.0.0.1:${port}`;
+}
+
+async function readAll(request: IncomingMessage): Promise<Uint8Array> {
+  const parts: Buffer[] = [];
+  for await (const part of request) parts.push(part as Buffer);
+  return Buffer.concat(parts);
+}
+
+/** A refusal with the words of Duale AI, outside the encryption. */
+export function refused(status: number, code: string, detail: string): OuterAnswer {
+  return { status, body: JSON.stringify(problem(status, code, detail)) };
+}
+
+export async function startPlatform(): Promise<Platform> {
+  const received: Received[] = [];
+  const outer: OuterRequest[] = [];
+  const routes: {
+    service: Service;
+    method: string;
+    path: string | RegExp;
+    answer: (request: Received) => Answer | Promise<Answer>;
+  }[] = [];
+  const issuer = generateKeyPairSync("x25519");
+  // The SDK keeps the credential of a token for the whole program: a new platform needs a new token.
+  const tokenPrefix = `dualeai_${randomBytes(8).toString("hex")}_`;
+  const credentials = new Map<string, { psk: string; identity: string }>();
+  const failures: unknown[] = [];
+  let keys = new Map(SERVICES.map((service) => [service, { id: randomBytes(16), ...keyPair() }]));
+  let skewMs = 0;
+  let interceptor: Interceptor = () => undefined;
+
+  /** The encryption reads the clock of the computer: `work` sees the one of the platform. */
+  function onPlatformTime<T>(work: () => T): T {
+    const clock = Date.now;
+    Date.now = () => clock() - skewMs;
+    try {
+      return work();
+    } finally {
+      Date.now = clock;
+    }
+  }
+
+  function exchange(request: OuterRequest): OuterAnswer {
+    const { success, data: body } = platformTokenPlatformTokenIssueRequestSchema.safeParse(
+      JSON.parse(Buffer.from(request.body).toString()),
+    );
+    if (!success) return refused(422, "VALIDATION_ERROR", "Request validation failed");
+    const authorization = request.headers["authorization"] ?? "";
+    let identity: string;
+    let lifetimeMs = 8 * 3_600_000;
+    if (authorization.startsWith(`Bearer ${tokenPrefix}`)) {
+      identity = `agent:${authorization.slice(`Bearer ${tokenPrefix}`.length)}`;
+    } else if (authorization === `DPoP ${ACCESS_TOKEN}`) {
+      if (request.headers["dpop"] !== `${request.method} ${request.url} ${NONCE}`) {
+        return {
+          ...refused(401, "AUTHENTICATION_FAILED", "Use the nonce"),
+          headers: { "www-authenticate": 'DPoP error="use_dpop_nonce"', "dpop-nonce": NONCE },
+        };
+      }
+      if (body.tenant_id !== TENANT) return refused(400, "BAD_REQUEST", "Name a tenant");
+      identity = "user:00000000-0000-4000-8000-000000000001";
+      lifetimeMs = 600_000;
+    } else {
+      return refused(403, "AUTHORIZATION_FAILED", "API token is not valid");
+    }
+    const client = createPublicKey({
+      key: { kty: "OKP", crv: "X25519", x: Buffer.from(body.client_public_key, "hex").toString("base64url") },
+      format: "jwk",
+    });
+    // As the SDK derives it. The credential tests settle it for both, with a value calculated outside this repository.
+    const shared = diffieHellman({ privateKey: issuer.privateKey, publicKey: client });
+    const psk = Buffer.from(hkdfSync("sha256", shared, "", "dualeai-platform-token/1", 32)).toString("hex");
+    const id = randomBytes(64).toString("hex");
+    credentials.set(id, { psk: `dualeai_${psk}`, identity });
+    const issuerKey = issuer.publicKey.export({ format: "jwk" }).x ?? "";
+    return {
+      status: 201,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        psk_id: id,
+        issuer_public_key: Buffer.from(issuerKey, "base64url").toString("hex"),
+        identity,
+        tenant_id: TENANT,
+        assurance_level: identity.startsWith("agent:") ? "aal2" : "aal1",
+        valid_until: new Date(Date.now() - skewMs + lifetimeMs).toISOString(),
+        added_by_a_later_version: true,
+      }),
+    };
+  }
+
+  function keyRecord(service: Service): Uint8Array {
+    const key = keys.get(service);
+    if (key === undefined) throw new Error(`no key for ${service}`);
+    const lease = Buffer.alloc(4);
+    lease.writeUInt32BE(887);
+    return Buffer.concat([Buffer.from("HHKD"), Buffer.from([2, key.id.length]), key.id, key.publicKey, lease]);
+  }
+
+  async function protectedRequest(service: Service, envelope: Uint8Array, response: ServerResponse): Promise<void> {
+    // The SDK started the encryption with its own copy. This shares it, or starts it for another program.
+    await initialize(await readFile(new URL("../../dist/hpke.wasm", import.meta.url)));
+    const refuse = (status: number, text: string): void => {
+      response.writeHead(status, { "content-type": "text/plain" }).end(text);
+    };
+    const key = keys.get(service);
+    if (key === undefined) throw new Error(`no key for ${service}`);
+    const server = new Server(key.privateKey, key.id, { maxRequestBytes: 8 * 1024 * 1024 });
+    let opened;
+    let identity;
+    try {
+      const parsed = server.preparse(envelope);
+      const credential = credentials.get(Buffer.from(parsed.pskId).toString("hex"));
+      if (credential === undefined) {
+        refuse(400, "invalid protected request");
+        return;
+      }
+      identity = credential.identity;
+      const authenticated = onPlatformTime(() => parsed.authenticate(encoder.encode(credential.psk)));
+      opened = onPlatformTime(() => authenticated.admit({ accepted: true }));
+    } catch (error) {
+      if (!(error instanceof ProtocolError)) throw error;
+      if (error.code === "invalid_request_time") refuse(409, "protected request time rejected");
+      else refuse(400, "invalid protected request");
+      return;
+    }
+    const { method, path, headers, body } = opened.request;
+    const text = Buffer.from(body).toString();
+    const request: Received = {
+      service,
+      method,
+      path,
+      headers: Object.fromEntries(headers.map(({ name, value }) => [name, value])),
+      body: text === "" ? undefined : (JSON.parse(text) as unknown),
+      identity,
+    };
+    received.push(request);
+    const route = routes.findLast(
+      (one) =>
+        one.service === service &&
+        one.method === method &&
+        (typeof one.path === "string" ? one.path === path.split("?", 1)[0] : one.path.test(path)),
+    );
+    const answer: Answer =
+      route === undefined
+        ? { status: 404, json: problem(404, "NOT_FOUND", `This test gives no answer to ${method} ${path}`) }
+        : await route.answer(request);
+    if ("cut" in answer) {
+      response.socket?.destroy();
+    } else if ("events" in answer) {
+      const stream = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
+      const events =
+        Symbol.asyncIterator in answer.events
+          ? answer.events[Symbol.asyncIterator]()
+          : answer.events[Symbol.iterator]();
+      response.on("close", () => {
+        // An iterable that waits for ever answers `return()` never.
+        void events.return?.();
+      });
+      response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE, "cache-control": "no-store, no-transform" });
+      response.write(stream.start);
+      try {
+        for (let event = await events.next(); event.done !== true; event = await events.next()) {
+          if (response.destroyed) return;
+          response.write(stream.sealSseBlock(encoder.encode(event.value)));
+        }
+      } catch {
+        response.destroy();
+        return;
+      }
+      response.write(stream.finish());
+      response.end();
+    } else {
+      const fields = {
+        ...(answer.json === undefined ? {} : { "content-type": "application/json" }),
+        ...answer.headers,
+      };
+      const envelopeOut = opened.protectResponse({
+        status: answer.status,
+        headers: Object.entries(fields).map(([name, value]) => ({ name, value })),
+        body: encoder.encode(answer.json === undefined ? "" : JSON.stringify(answer.json)),
+      });
+      response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE }).end(envelopeOut);
+    }
+  }
+
+  async function serve(message: IncomingMessage, response: ServerResponse): Promise<void> {
+    const url = `https:/${message.url ?? "/"}`;
+    const request: OuterRequest = {
+      url,
+      method: message.method ?? "GET",
+      headers: Object.fromEntries(Object.entries(message.headers).map(([name, value]) => [name, String(value)])),
+      body: await readAll(message),
+    };
+    outer.push(request);
+    response.setHeader("date", new Date(Date.now() - skewMs).toUTCString());
+    const send = (answer: OuterAnswer): void => {
+      if ("cut" in answer) response.socket?.destroy();
+      else response.writeHead(answer.status, answer.headers).end(answer.body);
+    };
+    const replaced = await interceptor(request);
+    if (replaced !== undefined) {
+      send(replaced);
+      return;
+    }
+    const { hostname, pathname } = new URL(url);
+    const service = SERVICES.find((one) => pathname === `/${one}/v1/hpke`);
+    if (hostname === "storage.test" && request.method === "PUT") {
+      send({ status: 200, headers: { etag: `"${createHash("md5").update(request.body).digest("hex")}"` } });
+    } else if (pathname === "/profile/v1/raw/platform-token" && request.method === "POST") {
+      send(exchange(request));
+    } else if (service !== undefined && request.method === "GET") {
+      response.writeHead(200, { "content-type": "application/octet-stream" }).end(keyRecord(service));
+    } else if (service !== undefined && request.headers["content-type"] === REQUEST_MEDIA_TYPE) {
+      await protectedRequest(service, request.body, response);
+    } else {
+      send({ status: 404 });
+    }
+  }
+
+  const server = createServer((message, response) => {
+    serve(message, response).catch((error: unknown) => {
+      if (message.destroyed && !message.complete) return; // the client left during its upload
+      failures.push(error);
+      response.destroy();
+    });
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = server.address() as AddressInfo;
+  const realFetch = globalThis.fetch;
+  // No test asks an address outside this computer.
+  globalThis.fetch = (input, init) => {
+    const { origin, hostname, pathname, search } = new URL(input instanceof Request ? input.url : input);
+    if (hostname === "127.0.0.1") return realFetch(input, init);
+    if (origin !== "https://platform.test" && origin !== "https://storage.test") {
+      return Promise.reject(new Error(`A test asked ${origin}`));
+    }
+    return realFetch(`http://127.0.0.1:${port}/${hostname}${pathname}${search}`, init);
+  };
+
+  return {
+    endpoint: "https://platform.test",
+    address: `http://127.0.0.1:${port}`,
+    token: `${tokenPrefix}stock-desk`,
+    tokenOf: (agentId) => tokenPrefix + agentId,
+    received,
+    outer,
+    on(service, method, path, answer) {
+      routes.push({ service, method, path, answer });
+    },
+    intercept(answer) {
+      interceptor = answer;
+    },
+    revoke() {
+      credentials.clear();
+    },
+    rotateKey() {
+      keys = new Map(SERVICES.map((service) => [service, { id: randomBytes(16), ...keyPair() }]));
+    },
+    clockSkew(ms) {
+      skewMs = ms;
+    },
+    async stop() {
+      globalThis.fetch = realFetch;
+      const closed = new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+      server.closeAllConnections();
+      await closed;
+      if (failures.length > 0) throw failures[0];
+    },
+  };
+}

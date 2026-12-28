@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: release-build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # Sigstore signing for attestations
+      attestations: write
+      artifact-metadata: write # Documented by actions/attest v4, which both attest actions wrap
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # version.sh needs tags
+
+      # Caching is deliberately OFF in the release path. A poisoned cache entry
+      # would be baked into a published, attested artifact, and the attestation
+      # would faithfully certify the compromised bytes.
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: make install
+
+      - name: Inject version from git tag
+        run: |
+          VERSION=$(make version-npm)
+          echo "Injecting version: $VERSION (full: $(make version-full))"
+          npm version --no-git-tag-version --allow-same-version "$VERSION"
+
+      - name: Check the version against the release
+        # A commit can carry several tags, and npm never takes a version back.
+        if: github.event_name == 'release'
+        run: test "v$(npm pkg get version | tr -d '"')" = "$GITHUB_REF_NAME"
+
+      - name: Build package
+        # Not `make test-package`: it installs and runs packages that no lock holds, beside the archive to sign.
+        run: make package
+
+      - name: Generate SBOMs
+        # `npm sbom --omit dev` leaves out zod, because a development dependency also uses it.
+        run: |
+          npm pkg delete devDependencies
+          npm prune --ignore-scripts
+          npm sbom --sbom-format cyclonedx > sbom.cyclonedx.json
+          npm sbom --sbom-format spdx > sbom.spdx.json
+
+      - name: Attest SBOM (CycloneDX)
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/*.tgz
+          sbom-path: sbom.cyclonedx.json
+
+      - name: Attest SBOM (SPDX)
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/*.tgz
+          sbom-path: sbom.spdx.json
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-path: dist/*.tgz
+
+      - name: Upload the package and its SBOMs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: package
+          path: |
+            dist/*.tgz
+            sbom.*.json
+          retention-days: 30
+
+  stage-npm:
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/dualeai
+    permissions:
+      id-token: write # Job level only: npm exchanges it for a short-lived token
+
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: package
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "^24.24.0" # `npm stage` needs npm 11.15 or later
+          package-manager-cache: false
+
+      - name: Stage on npm
+        # Staged, not published: a maintainer approves it on npm with a second factor.
+        run: npm stage publish ./dist/*.tgz
+
+  upload-release:
+    needs: stage-npm
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: package
+
+      - name: Upload to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/*.tgz sbom.*.json --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Ask for the approval
+        run: echo 'Approve this version on [npm](https://www.npmjs.com/package/dualeai).' >> "$GITHUB_STEP_SUMMARY"

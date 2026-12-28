@@ -1,0 +1,96 @@
+name: Test
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# Deny by default. A compromised third-party action cannot scrape a broad GITHUB_TOKEN
+# out of runner memory if the token has no scopes to begin with.
+permissions: {}
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} / bun ${{ matrix.bun }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read # The only scope a test job needs.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: "24", bun: "1.4.x" }
+          - { node: "26", bun: "1.5.x" }
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ matrix.bun }}
+
+      - name: Install dependencies
+        run: make install
+
+      - name: Run static checks
+        run: make test-static
+
+      - name: Run tests
+        run: make test-func
+
+      - name: Check the package
+        run: make test-package
+
+  browser:
+    name: chrome and safari
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: make install
+
+      - name: Run tests
+        run: make func-browser
+
+  # Stable branch-protection context for the develop ruleset. The job names above carry
+  # versions, so none of them can provide its required `build` check.
+  build:
+    name: build
+    if: ${{ always() }}
+    needs: [test, browser]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 2
+    steps:
+      - name: Require every test job
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          BROWSER_RESULT: ${{ needs.browser.result }}
+        run: test "$TEST_RESULT" = success && test "$BROWSER_RESULT" = success

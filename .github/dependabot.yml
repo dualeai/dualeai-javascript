@@ -1,0 +1,26 @@
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    # Version updates follow the integration branch. Dependabot security updates target
+    # the repository's default branch instead; CONTRIBUTING.md records that exception.
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      # A malicious release is usually found, and removed, within days.
+      default-days: 7
+    ignore:
+      # Two major versions cannot talk to each other. The tests run both ends from this package, so they would pass.
+      # Maintainers move it together with the service.
+      - dependency-name: "@dualeai/hpke-http"
+        update-types: ["version-update:semver-major"]
+  # Pinning actions to SHAs without automated bumping is only half the control: pins
+  # rot into "old pinned SHA with a known CVE".
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "develop"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
