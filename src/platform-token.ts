@@ -2,7 +2,7 @@
 // lives for hours or minutes. Only this exchange carries the API token, and nothing ever carries the secret of the
 // platform token: both sides compute it from the public keys that they give each other.
 import { DualeAIAuthError } from "./exceptions.js";
-import { abortable, answerError, parseJson, problemOf } from "./events/client.js";
+import { abortable, answerError, parseJson, problemOf, settlesWithin } from "./events/client.js";
 import { challenge, fromHex, outerFailure, platformFetch } from "./events/http-transport.js";
 import type { Caller } from "./events/transport.js";
 import { platformTokenPlatformTokenIssueResponseSchema } from "./models/platform-token.zod.js";
@@ -28,6 +28,8 @@ export interface CredentialProvider {
 const PAUSE_MS = 60_000;
 /** For one exchange, which can outlive the calls that wait for it. A person can have to sign in again. */
 const EXCHANGE_MS = 60_000;
+/** The longest that a call waits for a renewal while its token still holds. */
+const RENEWAL_MS = 5_000;
 
 interface Held {
   readonly token: PlatformToken;
@@ -129,7 +131,12 @@ function provider(
       if (holds && (now < held.renewAt || performance.now() < shelf.renewalPausedUntil)) return held.token;
       shelf.renewalPausedUntil = performance.now() + PAUSE_MS;
       try {
-        return (await renew(shelf, start, signal)).token;
+        const renewal = renew(shelf, start, signal);
+        // The exchange goes on without this call, for the next ones.
+        if (holds && !(await settlesWithin(renewal, RENEWAL_MS))) {
+          throw new DOMException("The renewal takes too long.", "TimeoutError");
+        }
+        return (await renewal).token;
       } catch (error) {
         signal.throwIfAborted();
         if (!holds) throw error;

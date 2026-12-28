@@ -6,7 +6,7 @@ import { DualeAIAuthError, DualeAIConnectionError } from "../dist/exceptions.js"
 import type { CredentialProvider } from "../dist/platform-token.js";
 import type { Logger, SignInCredential } from "../dist/types.js";
 import { ACCESS_TOKEN, refused, startPlatform, type OuterRequest, type Platform } from "./support/platform.ts";
-import { problem } from "./support/shared.ts";
+import { problem, until } from "./support/shared.ts";
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
@@ -57,6 +57,16 @@ function clock(t: TestContext): (ms: number) => void {
   return (ms) => {
     ahead += ms;
   };
+}
+/** Asks for the credential, and ends at once a wait of several seconds that starts with the call. */
+function hurried(t: TestContext, credentials: CredentialProvider): ReturnType<CredentialProvider["get"]> {
+  const waits: (() => void)[] = [];
+  const timers = t.mock.method(globalThis, "setTimeout", (end: () => void) => void waits.push(end));
+  const token = credentials.get(waiting);
+  // The timers of `fetch` come later, and stay real.
+  timers.mock.restore();
+  for (const end of waits) end();
+  return token;
 }
 
 test("the secret is the one that the Python SDK computes from the same keys", async (t: TestContext) => {
@@ -157,6 +167,30 @@ test("while a renewal fails, the credential is used to its end, with one try and
   assert.notEqual((await credentials.get(waiting)).pskId, first.pskId);
 });
 
+test("a renewal that gets no answer holds no call for its whole limit, and still serves the next ones", async (t: TestContext) => {
+  const advance = clock(t);
+  const credentials = agent(platform.token);
+  const first = await credentials.get(waiting);
+  const gate = Promise.withResolvers<undefined>();
+  platform.intercept(() => gate.promise);
+  advance(8 * HOUR - 10 * MINUTE);
+  let used = "";
+  const use = ({ pskId }: { pskId: string }) => {
+    used = pskId;
+  };
+  void hurried(t, credentials).then(use);
+  await until(() => used !== "");
+  assert.equal(used, first.pskId);
+  assert.match(String(warnings[0]?.[0]), /ends in 10 min/);
+
+  gate.resolve(undefined);
+  await until(() => {
+    void credentials.get(waiting).then(use);
+    return used !== first.pskId;
+  });
+  assert.deepEqual([platform.outer.length, warnings.length], [2, 1]);
+});
+
 test("a refused API token is an error of the token, with the words of the platform", async () => {
   platform.intercept(() => refused(403, "AUTHORIZATION_FAILED", "Not accepted"));
   await assert.rejects(agent(platform.token).get(waiting), (error) => {
@@ -233,14 +267,15 @@ test("an answer that is no credential is an error that names the place and not t
   }
 });
 
-test("an exchange goes on when a call that waits for it is given up", async () => {
+test("an exchange goes on when a call that waits for it is given up", async (t: TestContext) => {
   const gate = Promise.withResolvers<undefined>();
   platform.intercept(() => gate.promise);
   const credentials = agent(platform.token);
   const reason = new Error("the visitor left");
   const leaving = new AbortController();
   const givenUp = credentials.get(leaving.signal);
-  const patient = credentials.get(waiting);
+  // Without a credential to use, it has no other limit than the one of the exchange.
+  const patient = hurried(t, credentials);
   leaving.abort(reason);
   await assert.rejects(givenUp, (error) => error === reason);
   gate.resolve(undefined);
