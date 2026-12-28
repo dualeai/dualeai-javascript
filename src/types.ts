@@ -372,8 +372,8 @@ export interface DualeAISDK extends AsyncDisposable {
   tool<S extends Schema, F extends ToolFunction<S>>(options: ToolOptions<S>, run: F): F;
   readonly libraries: LibrariesClient;
   /**
-   * Gives the running Tool calls 30 seconds to finish, then ends every call that still waits, and refuses new ones. Stops
-   * no Task. `await using` does it for you.
+   * Takes no new Task, gives the running Tool calls 30 seconds to finish, then ends every call that still waits, and
+   * refuses new ones. Stops no Task. `await using` does it for you.
    */
   close(): Promise<void>;
 }

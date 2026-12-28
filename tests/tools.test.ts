@@ -744,7 +744,7 @@ test("nothing is left running once the Tasks ended, so the program can end by it
 
 // Closing
 
-test("close() lets the running calls finish, and takes no new one", async () => {
+test("close() lets the running calls finish, and takes no new one and no new Task", async () => {
   const duale = await start();
   const { promise, resolve } = Promise.withResolvers<string>();
   let runs = 0;
@@ -758,7 +758,8 @@ test("close() lets the running calls finish, and takes no new one", async () => 
 
   const closing = duale.sdk.close();
   duale.call({ id: "new" });
-  await duale.serve("task-000000000002");
+  // Nobody would answer the calls of this Task.
+  await assert.rejects(duale.serve("task-000000000002"), { name: "DualeAIConnectionError", retryable: false });
   await until(() => duale.readers() === 0);
   resolve("3 units");
   await closing;

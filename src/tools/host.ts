@@ -1,6 +1,6 @@
 import type { Context } from "../context.js";
 import { abortable, call, followTask, settlesWithin } from "../events/client.js";
-import { BusinessError } from "../exceptions.js";
+import { BusinessError, DualeAIConnectionError } from "../exceptions.js";
 import type {
   AgentRegistrationMessage,
   BridgeToolResultsRequest,
@@ -22,11 +22,14 @@ type ToolResult = BridgeToolResultsRequest["tool_results"][number];
 /** The customer's functions, for the Tasks that one SDK delegates. */
 export interface ToolHost {
   readonly tool: DualeAISDK["tool"];
-  /** Offers the declared Tools to the Tasks of the Agent. Does nothing without a Tool, or when the last offer holds. */
+  /**
+   * Offers the declared Tools to the Tasks of the Agent. Does nothing without a Tool, or when the last offer holds.
+   * Throws after `close()`.
+   */
   offer(signal: AbortSignal | undefined): Promise<void>;
   /** Runs the calls of one Task until its end, if a Tool is declared by now. Never throws. */
   serve(taskId: string): void;
-  /** Takes no new call, lets the running ones finish, answers the others. */
+  /** Takes no new Task and no new call, lets the running ones finish, answers the others. */
   close(): Promise<void>;
 }
 
@@ -43,6 +46,9 @@ export function toolHost(context: Context): ToolHost {
   const [closing, stopping] = [new AbortController(), new AbortController()];
 
   async function offer(signal: AbortSignal | undefined): Promise<void> {
+    context.closed.throwIfAborted();
+    // Nobody would answer the calls of a new Task.
+    if (closing.signal.aborted) throw new DualeAIConnectionError("The SDK is closing: it takes no new Task.", {});
     // A Tool is only ever added, so their number tells that one is new. An age below zero: the clock was set back.
     while (tools.size > 0 && (last.tools !== tools.size || Math.abs(Date.now() - last.at) >= timing.offerMs)) {
       if (onWorkers()) {
