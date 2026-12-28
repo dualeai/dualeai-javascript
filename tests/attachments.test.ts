@@ -505,6 +505,13 @@ test("a file that failed is sent again only when Duale AI says that the same byt
 
 test("a document that was created, then read before its lost answer came again, is found", () =>
   inWorld(async ({ attach, libraries, sent }) => {
+    const files = [{ data: new Blob(["a"]), filename: "a.txt" }];
+    // The same file is there already, and Duale AI could not read it.
+    libraries.refuse("a.txt", "DOCUMENT_PROCESSING_FAILED", "A fault in Duale AI caused the failure.", true);
+    await uploadErrorOf(attach(files));
+    libraries.read = (document) => {
+      if (document.failure === null) document.status = "ready";
+    };
     let tries = 0;
     libraries.create = (request) => {
       tries += 1;
@@ -512,10 +519,10 @@ test("a document that was created, then read before its lost answer came again, 
       libraries.add(request);
       return { cut: true };
     };
-    const [attachment] = await attach([{ data: new Blob(["a"]), filename: "a.txt" }]);
+    const [attachment] = await attach(files);
     assert.equal(tries, 2);
-    assert.equal(sent().uploads, 1);
-    assert.equal(attachment?.key, libraries.documents[0]?.document_id);
+    assert.equal(sent().uploads, 2);
+    assert.equal(attachment?.key, libraries.documents[1]?.document_id);
   }));
 
 test("another conflict stays an error", () =>

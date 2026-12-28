@@ -269,8 +269,7 @@ async function sendEach(
       if (failures.length > 0) return;
       const { filename } = file;
       try {
-        // A document that failed for good counts too: the same bytes would fail again.
-        const document = held.find((one) => isSame(one, file) && one.failure?.retryable !== true);
+        const document = held.find((one) => holds(one, file));
         const documentId = document?.document_id ?? (await sendFile(file, to, partTurns));
         receipts[index] = { documentId, libraryId: to.libraryId, filename };
       } catch (error) {
@@ -287,9 +286,9 @@ async function sendEach(
   throw uploadError(first.error, first.filename, arrived, to.taskId);
 }
 
-/** Whether a document of a Task holds this file. */
-function isSame({ filename, tags }: PublicIndexedDocument, file: OpenFile): boolean {
-  return filename === file.filename && tags[HASH_TAG] === file.hash;
+/** Whether a document of a Task holds this file. One that failed for good does: the same bytes would fail again. */
+function holds({ filename, tags, failure }: PublicIndexedDocument, file: OpenFile): boolean {
+  return filename === file.filename && tags[HASH_TAG] === file.hash && failure?.retryable !== true;
 }
 
 /** Sends one file, then adds it to the Library. Gives the ID of the document. */
@@ -330,7 +329,7 @@ async function sendFile(file: OpenFile, to: Destination, turns: Turns): Promise<
     // When the answer was lost and Duale AI has read the file since, it refuses the second request: the file is there.
     // Only the tag of a Task's file tells which document it is.
     if (taskId === null || !(error instanceof BusinessError) || error.problemDetails?.status !== 409) throw error;
-    const document = (await documentsOf(to)).find((one) => isSame(one, file));
+    const document = (await documentsOf(to)).find((one) => holds(one, file));
     if (document === undefined) throw error;
     return document.document_id;
   }
