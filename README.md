@@ -356,7 +356,7 @@ Pin the version that you test with, and follow the [release notes](https://githu
 ## Project links
 
 - [Examples](https://github.com/dualeai/dualeai-javascript/tree/main/examples): complete programs for each part of the SDK
-- [Documentation](https://duale.ai/en/docs/sdk): concepts, limits, and permissions. Its samples are in Python
+- [Documentation](https://duale.ai/en/docs/sdk): concepts, limits, and permissions
 - [Data protection](https://duale.ai/en/docs/security/data-protection): where your data goes, and what is kept
 - [Python SDK](https://github.com/dualeai/dualeai-python)
 - [Issues](https://github.com/dualeai/dualeai-javascript/issues)
