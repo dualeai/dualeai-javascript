@@ -369,20 +369,26 @@ test("data in memory arrives whole, under the last part of its name", () =>
 
 test("a part that is lost, refused for a moment or slowed down is sent again", () =>
   inWorld(async ({ sdk, libraries, platform }) => {
-    for (const fault of ["lost", 500, 503, 429] as const) {
+    // The words of S3 and of Cloudflare R2 for a part that did not arrive whole.
+    const cut = ["RequestTimeout", "IncompleteBody", "ClientDisconnect"].map((code) => ({
+      status: 400,
+      body: `<?xml version="1.0"?><Error><Code>${code}</Code></Error>`,
+    }));
+    const answers = [500, 503, 429, 408].map((status) => ({ status, body: "<Error/>" }));
+    for (const fault of [{ cut: true } as const, ...answers, ...cut]) {
       let tries = 0;
       platform.intercept(({ method }) => {
         if (method !== "PUT") return undefined;
         tries += 1;
         if (tries > 1) return undefined;
-        return fault === "lost" ? { cut: true } : { status: fault, body: "<Error/>" };
+        return fault;
       });
       const start = performance.now();
-      const file = { data: new Blob([`after ${fault}`]), filename: "a.txt" };
+      const file = { data: new Blob(["the whole part"]), filename: "a.txt" };
       const [receipt] = await sdk.libraries.upload(LIBRARY, [file]);
-      assert.equal(String(libraries.bytes.get(receipt?.documentId ?? "")), `after ${fault}`);
+      assert.equal(String(libraries.bytes.get(receipt?.documentId ?? "")), "the whole part");
       assert.equal(tries, 2);
-      const least = fault === 429 ? WAITS.crowdedWaitMs : 0;
+      const least = "status" in fault && fault.status === 429 ? WAITS.crowdedWaitMs : 0;
       assert.ok(performance.now() - start >= least, "too many requests were sent again too early");
     }
   }));

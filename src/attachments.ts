@@ -336,6 +336,9 @@ async function sendFile(file: OpenFile, to: Destination, turns: Turns): Promise<
   }
 }
 
+/** The words of the storage for a part that did not arrive whole, under the status of a wrong request. */
+const CUT = /<Code>(?:RequestTimeout|IncompleteBody|ClientDisconnect)/;
+
 /** Sends one part to the file storage, again when it is lost: a part that arrives twice is stored once. */
 function sendPart(
   context: Context,
@@ -346,11 +349,13 @@ function sendPart(
   const bytes = data.slice(offset, offset + length);
   return attempt(context, until, async ({ signal }) => {
     const answer = await context.transport.put(upload_url, bytes, signal);
-    await answer.body?.cancel();
     const { ok, status } = answer;
+    let said = "";
+    if (status === 400) said = await answer.text().catch(() => "");
+    else await answer.body?.cancel();
     if (!ok) {
       const code = status === 429 ? "RATE_LIMIT_EXCEEDED" : null;
-      const retryable = status === 429 || status >= 500;
+      const retryable = status === 408 || status === 429 || status >= 500 || CUT.test(said);
       throw new DualeAIError(`the file storage answered HTTP ${status}.`, { code, retryable });
     }
     const etag = answer.headers.get("etag");
