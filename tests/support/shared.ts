@@ -12,13 +12,16 @@ export const quiet: Logger = {
   error: () => undefined,
 };
 
+/** What the SDK logs of its roots at the first call. A logger that tests another line leaves it out. */
+export const ROOTS_LINE = "The SDK uses only the keys that these roots signed";
+
 /** An SDK on `platform` that waits a millisecond before it tries again. */
 export function quickSdk(
-  { token, endpoint }: Pick<Platform, "token" | "endpoint">,
+  { token, endpoint, trustedRootsFile }: Pick<Platform, "token" | "endpoint" | "trustedRootsFile">,
   changes: Partial<Timing>,
   logger = quiet,
 ): DualeAISDK {
-  return connectedSdk({ token, endpoint, logger }, { ...TIMING, firstWaitMs: 1, ...changes });
+  return connectedSdk({ token, endpoint, trustedRootsFile, logger }, { ...TIMING, firstWaitMs: 1, ...changes });
 }
 
 /** What never comes fails the test: no run waits for ever. */

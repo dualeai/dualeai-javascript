@@ -6,7 +6,12 @@ interface NodeFs {
   openAsBlob(path: string): Promise<Blob>;
   readonly promises: {
     stat(path: string): Promise<{ readonly size: number; readonly mtimeMs: number; isFile(): boolean }>;
+    readFile(path: string, encoding: "utf8"): Promise<string>;
   };
+}
+/** `node:path`, as far as the SDK uses it. */
+interface NodePath {
+  resolve(path: string): string;
 }
 /** `node:crypto`, as far as the SDK uses it. */
 interface NodeCrypto {
@@ -24,16 +29,22 @@ interface Globals {
 }
 const globals = globalThis as unknown as Globals;
 
-// Both are undefined where the modules of Node are absent, such as in a page.
+// Each is undefined where the modules of Node are absent, such as in a page.
+// TODO: nothing checks whether a path works on Cloudflare Workers, whose `node:fs`, with `nodejs_compat` and a
+// compatibility date of 2025-09-01 or later, holds the bundled files under `/bundle`. The README says that Workers reads
+// files only from memory.
 export const nodeFs = globals.process?.getBuiltinModule?.("node:fs") as NodeFs | undefined;
+export const nodePath = globals.process?.getBuiltinModule?.("node:path") as NodePath | undefined;
 export const nodeCrypto = globals.process?.getBuiltinModule?.("node:crypto") as NodeCrypto | undefined;
 
 /**
  * A variable of the environment. Undefined when it is absent or empty. A tool that bundles a page writes the value of
- * `process.env.NAME` into the page: reading by a name that comes from outside keeps a secret out of it.
+ * `process.env.NAME` into the page: reading by a name that comes from outside keeps a secret out of it. Only the
+ * environment's own names: another package that adds a name to every object chooses no setting.
  */
 export function readEnv(name: string): string | undefined {
-  const value = globals.process?.env?.[name];
+  const env = globals.process?.env;
+  const value = env !== undefined && Object.hasOwn(env, name) ? env[name] : undefined;
   return value === "" ? undefined : value;
 }
 

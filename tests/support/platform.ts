@@ -1,11 +1,14 @@
 // A platform on this computer: it issues credentials and opens each encrypted request as Duale AI does.
 import { createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { fileURLToPath } from "node:url";
 import { initialize, ProtocolError, REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE, Server } from "@dualeai/hpke-http/browser";
 import type { Service } from "../../dist/events/transport.js";
 import { platformTokenPlatformTokenIssueRequestSchema } from "../../dist/models/platform-token.zod.js";
+import { KEYS, type SignedKey } from "./keys.ts";
 import { problem } from "./shared.ts";
 
 /** One request that the platform opened. */
@@ -35,7 +38,7 @@ export interface OuterRequest {
   readonly body: Uint8Array;
 }
 export type OuterAnswer =
-  | { readonly status: number; readonly headers?: Record<string, string>; readonly body?: string }
+  | { readonly status: number; readonly headers?: Record<string, string>; readonly body?: string | Uint8Array }
   /** The connection is lost after the request arrived. */
   | { readonly cut: true };
 
@@ -43,6 +46,8 @@ type Interceptor = (request: OuterRequest) => OuterAnswer | undefined | Promise<
 
 export interface Platform {
   readonly endpoint: "https://platform.test";
+  /** The file of the root that signed the key of each service. Without it, the SDK trusts only Duale AI's own roots. */
+  readonly trustedRootsFile: string;
   /** Where it listens: it reads `<address>/<host>/<path>` as `https://<host>/<path>`. A browser asks there. */
   readonly address: string;
   /** A token of the service account supplied with the Agent `stock-desk`. No other platform accepts it. */
@@ -64,7 +69,7 @@ export interface Platform {
   intercept(answer: Interceptor): void;
   /** Forgets every credential issued so far. The service token still gives a new one. */
   revoke(): void;
-  /** Every service changes its key, and forgets the earlier one at once. */
+  /** Every service changes its key, and forgets the earlier one at once. The root that signed them stays. */
   rotateKey(): void;
   /** How far the clock of this computer is ahead of the one of the platform. Negative: behind. */
   clockSkew(ms: number): void;
@@ -80,10 +85,30 @@ export const ACCESS_TOKEN = "person-access-token";
 const SERVICES: readonly Service[] = ["http-bridge", "libraries"];
 const encoder = new TextEncoder();
 
-function keyPair(): { privateKey: Uint8Array; publicKey: Uint8Array } {
-  const { d, x } = generateKeyPairSync("x25519").privateKey.export({ format: "jwk" });
-  if (d === undefined || x === undefined) throw new Error("no X25519 key");
-  return { privateKey: Buffer.from(d, "base64url"), publicKey: Buffer.from(x, "base64url") };
+const ROOT = new URL("root.public.pem", import.meta.url);
+/** `roots` as the module that a copy of the package imports in the place of Duale AI's roots. A page reads no file. */
+export function shippedRootsModule(roots: string): string {
+  return `export default ${JSON.stringify(roots)};\n`;
+}
+/** The module of the root of the platform. */
+export const SHIPPED_ROOT_MODULE = shippedRootsModule(readFileSync(ROOT, "utf8"));
+
+/** The SDK started the encryption with its own copy. This shares it, or starts it when the SDK runs in another process. */
+async function startEncryption(): Promise<void> {
+  await initialize(await readFile(new URL("../../dist/hpke.wasm", import.meta.url)));
+}
+
+/** What a key GET of a service that holds `key` answers, as the encryption library serves it. */
+export async function recordOf({ privateKey, keyRecord }: SignedKey): Promise<Uint8Array> {
+  await startEncryption();
+  const server = new Server(privateKey, keyRecord);
+  try {
+    const record = server.keyRecord;
+    if (record === undefined) throw new Error("a key without a signed record");
+    return record;
+  } finally {
+    server.close();
+  }
 }
 
 /** An address where nobody listens. */
@@ -108,7 +133,7 @@ export function refused(status: number, code: string, detail: string): OuterAnsw
 
 export async function startPlatform(): Promise<Platform> {
   // The settings of the developer who runs the tests, or of the test before, decide nothing.
-  for (const name of ["DUALEAI_TOKEN", "DUALEAI_AGENT_ID", "DUALEAI_ENDPOINT"])
+  for (const name of ["DUALEAI_TOKEN", "DUALEAI_AGENT_ID", "DUALEAI_ENDPOINT", "DUALEAI_TRUSTED_ROOTS_FILE"])
     Reflect.deleteProperty(process.env, name);
   const received: Received[] = [];
   const outer: OuterRequest[] = [];
@@ -123,7 +148,10 @@ export async function startPlatform(): Promise<Platform> {
   const tokenPrefix = `dualeai_${randomBytes(8).toString("hex")}_`;
   const credentials = new Map<string, { psk: string; identity: string }>();
   const failures: unknown[] = [];
-  let keys = new Map(SERVICES.map((service) => [service, { id: randomBytes(16), ...keyPair() }]));
+  let keys = new Map<Service, SignedKey>([
+    ["http-bridge", KEYS[0]],
+    ["libraries", KEYS[1]],
+  ]);
   let skewMs = 0;
   let interceptor: Interceptor = () => undefined;
 
@@ -188,23 +216,20 @@ export async function startPlatform(): Promise<Platform> {
     };
   }
 
-  function keyRecord(service: Service): Uint8Array {
+  function keyRecord(service: Service): Promise<Uint8Array> {
     const key = keys.get(service);
     if (key === undefined) throw new Error(`no key for ${service}`);
-    const lease = Buffer.alloc(4);
-    lease.writeUInt32BE(887);
-    return Buffer.concat([Buffer.from("HHKD"), Buffer.from([2, key.id.length]), key.id, key.publicKey, lease]);
+    return recordOf(key);
   }
 
   async function protectedRequest(service: Service, envelope: Uint8Array, response: ServerResponse): Promise<void> {
-    // The SDK started the encryption with its own copy. This shares it, or starts it when the SDK runs in another process.
-    await initialize(await readFile(new URL("../../dist/hpke.wasm", import.meta.url)));
+    await startEncryption();
     const refuse = (status: number, text: string): void => {
       response.writeHead(status, { "content-type": "text/plain" }).end(text);
     };
     const key = keys.get(service);
     if (key === undefined) throw new Error(`no key for ${service}`);
-    const server = new Server(key.privateKey, key.id, { maxRequestBytes: 8 * 1024 * 1024 });
+    const server = new Server(key.privateKey, key.keyRecord, { maxRequestBytes: 8 * 1024 * 1024 });
     let opened;
     let identity;
     try {
@@ -309,7 +334,7 @@ export async function startPlatform(): Promise<Platform> {
     } else if (pathname === "/profile/v1/raw/platform-token" && request.method === "POST") {
       send(exchange(request));
     } else if (service !== undefined && request.method === "GET") {
-      response.writeHead(200, { "content-type": "application/octet-stream" }).end(keyRecord(service));
+      send({ status: 200, headers: { "content-type": "application/octet-stream" }, body: await keyRecord(service) });
     } else if (service !== undefined && request.headers["content-type"] === REQUEST_MEDIA_TYPE) {
       await protectedRequest(service, request.body, response);
     } else {
@@ -341,6 +366,7 @@ export async function startPlatform(): Promise<Platform> {
 
   return {
     endpoint: "https://platform.test",
+    trustedRootsFile: fileURLToPath(ROOT),
     address: `http://127.0.0.1:${port}`,
     token: `${tokenPrefix}stock-desk`,
     tokenOf: (serviceAccountId) => tokenPrefix + serviceAccountId,
@@ -356,7 +382,7 @@ export async function startPlatform(): Promise<Platform> {
       credentials.clear();
     },
     rotateKey() {
-      keys = new Map(SERVICES.map((service) => [service, { id: randomBytes(16), ...keyPair() }]));
+      keys = new Map(SERVICES.map((service) => [service, keys.get(service) === KEYS[0] ? KEYS[1] : KEYS[0]]));
     },
     clockSkew(ms) {
       skewMs = ms;

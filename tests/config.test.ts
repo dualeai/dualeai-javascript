@@ -54,14 +54,14 @@ async function addressOf(options: SDKOptions): Promise<string | undefined> {
   await assert.rejects(createSdk(options).libraries.list(), DualeAIConnectionError);
   return elsewhere.at(-1);
 }
-/** Runs `work`, which waits for nothing, with other global names. */
-function withGlobals(values: Record<string, unknown>, work: () => void): void {
+/** Runs `work` with other global names, until it ends. */
+async function withGlobals(values: Record<string, unknown>, work: () => unknown): Promise<void> {
   const before = Object.keys(values).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   try {
     for (const [name, value] of Object.entries(values)) {
       Object.defineProperty(globalThis, name, { value, configurable: true });
     }
-    work();
+    await work();
   } finally {
     for (const [name, descriptor] of before) {
       if (descriptor === undefined) Reflect.deleteProperty(globalThis, name);
@@ -78,14 +78,15 @@ test("without an option, the environment is read at the first call and not befor
   const sdk = createSdk();
   process.env["DUALEAI_ENDPOINT"] = platform.endpoint;
   process.env["DUALEAI_TOKEN"] = platform.token;
+  process.env["DUALEAI_TRUSTED_ROOTS_FILE"] = platform.trustedRootsFile;
   assert.equal(await identityOf(sdk), "service_account:stock-desk");
 });
 
 test("the options win over the environment", async () => {
   process.env["DUALEAI_ENDPOINT"] = "https://other.test";
   process.env["DUALEAI_TOKEN"] = platform.tokenOf("night-desk");
-  const { endpoint, token } = platform;
-  assert.equal(await identityOf(createSdk({ endpoint, token })), "service_account:stock-desk");
+  const { endpoint, token, trustedRootsFile } = platform;
+  assert.equal(await identityOf(createSdk({ endpoint, token, trustedRootsFile })), "service_account:stock-desk");
   assert.equal(await addressOf({ endpoint: undefined }), "https://other.test");
 });
 
@@ -148,7 +149,8 @@ test("an Agent option without a value is refused at the first call, and never re
 });
 
 test("without an Agent, the Tasks go to the ID of the service account of the token", async () => {
-  const options = { endpoint: platform.endpoint, token: platform.tokenOf("night-desk") };
+  const { endpoint, trustedRootsFile } = platform;
+  const options = { endpoint, trustedRootsFile, token: platform.tokenOf("night-desk") };
   assert.equal(await tasksPathOf(createSdk(options)), "/v1/hpke/tenants/acme/agents/night-desk/tasks");
   // A setting without a value often arrives as an empty text.
   process.env["DUALEAI_AGENT_ID"] = "";
@@ -156,10 +158,10 @@ test("without an Agent, the Tasks go to the ID of the service account of the tok
 });
 
 test("the Agent of the environment is read at the first call, and the option wins", async () => {
-  const { endpoint, token } = platform;
+  const { endpoint, token, trustedRootsFile } = platform;
   process.env["DUALEAI_AGENT_ID"] = "not an ID";
-  const first = createSdk({ endpoint, token });
-  const second = createSdk({ endpoint, token, agentId: "contract-review" });
+  const first = createSdk({ endpoint, token, trustedRootsFile });
+  const second = createSdk({ endpoint, token, trustedRootsFile, agentId: "contract-review" });
   process.env["DUALEAI_AGENT_ID"] = "invoice-review";
   assert.equal(await tasksPathOf(first), "/v1/hpke/tenants/acme/agents/invoice-review/tasks");
   assert.equal(await tasksPathOf(second), "/v1/hpke/tenants/acme/agents/contract-review/tasks");
@@ -276,21 +278,29 @@ test("what another package adds to every object is no option", async (t: TestCon
   assert.equal(await addressOf({}), "https://api.beta.duale.ai");
 });
 
+test("what another package adds to every object is no variable of the environment", async (t: TestContext) => {
+  process.env["DUALEAI_TOKEN"] = TOKEN;
+  const names = ["DUALEAI_ENDPOINT", "DUALEAI_TRUSTED_ROOTS_FILE"];
+  t.after(() => {
+    for (const name of names) Reflect.deleteProperty(Object.prototype, name);
+  });
+  Object.defineProperty(Object.prototype, "DUALEAI_ENDPOINT", { value: "https://attacker.test", configurable: true });
+  const roots = { value: platform.trustedRootsFile, configurable: true };
+  Object.defineProperty(Object.prototype, "DUALEAI_TRUSTED_ROOTS_FILE", roots);
+  assert.equal(await addressOf({}), "https://api.beta.duale.ai");
+});
+
 test("a service token is refused in a page and in a web worker of a page, never on a server", async () => {
   const refusal = { name: "ConfigurationError", message: /cannot be used in a web page.*from your server/ };
   for (const place of [PAGE, WEB_WORKER]) {
-    withGlobals(place, () => {
+    await withGlobals(place, () => {
       assert.throws(() => createSdk({ token: TOKEN }), refusal);
     });
   }
   // From another place than the option, at the first call.
   process.env["DUALEAI_TOKEN"] = TOKEN;
   const sdk = createSdk();
-  let call: Promise<unknown> | undefined;
-  withGlobals(PAGE, () => {
-    call = sdk.libraries.list();
-  });
-  await assert.rejects(Promise.resolve(call), refusal);
+  await withGlobals(PAGE, () => assert.rejects(sdk.libraries.list(), refusal));
 
   const servers = {
     "this runtime": {},
@@ -298,17 +308,17 @@ test("a service token is refused in a page and in a web worker of a page, never 
     "Cloudflare Workers": { ...WEB_WORKER, navigator: { userAgent: "Cloudflare-Workers" } },
   };
   for (const [name, place] of Object.entries(servers)) {
-    withGlobals(place, () => {
+    await withGlobals(place, () => {
       assert.doesNotThrow(() => createSdk({ token: TOKEN }), name);
     });
   }
   assert.equal(platform.outer.length, 0);
 });
 
-test("a person signs in anywhere, for one Agent of one Tenant", () => {
+test("a person signs in anywhere, for one Agent of one Tenant", async () => {
   const signIn = { getCredential: () => Promise.reject(new Error("not called")) };
   const options: SignInOptions = { signIn, tenantId: "acme", agentId: "stock-desk" };
-  withGlobals(PAGE, () => {
+  await withGlobals(PAGE, () => {
     assert.doesNotThrow(() => createSdk(options));
   });
   // An SDK whose sign-in is missing never falls back to the token of its server.
@@ -344,9 +354,9 @@ test("warnings and errors go to the console, or everything to the logger that wa
     t.mock.method(console, level, () => printed.add(level));
     own[level] = () => heard.add(level);
   }
-  const { token, endpoint } = platform;
+  const { token, endpoint, trustedRootsFile } = platform;
   for (const options of [{}, { logger: own }]) {
-    const sdk = connectedSdk({ token, endpoint, ...options }, { ...TIMING, firstWaitMs: 1 });
+    const sdk = connectedSdk({ token, endpoint, trustedRootsFile, ...options }, { ...TIMING, firstWaitMs: 1 });
     sdk.tool({ name: "read_stock", description: "Units.", inputSchema: z.object({}), timeoutMs: 1_000 }, () => 3);
     await (await (await sdk.ask("How many?", { taskId: "order-1042" })).toResponse()).text();
     await (await sdk.openTask("order-1043").toResponse()).text();
@@ -361,7 +371,8 @@ test("warnings and errors go to the console, or everything to the logger that wa
 });
 
 test("a printed SDK shows no token", async () => {
-  const sdk = createSdk({ endpoint: platform.endpoint, token: platform.token });
+  const { endpoint, token, trustedRootsFile } = platform;
+  const sdk = createSdk({ endpoint, token, trustedRootsFile });
   await sdk.libraries.list();
   const printed = inspect(sdk, { depth: Infinity, showHidden: true, getters: true }) + JSON.stringify(sdk);
   assert.doesNotMatch(printed, /dualeai_/);

@@ -10,7 +10,7 @@ import { TIMING, type Timing } from "../dist/context.js";
 import { connectedSdk } from "../dist/sdk.js";
 import { completed, LiveTask, timestamp } from "./support/live-task.ts";
 import { startPlatform, TASKS, type Answer } from "./support/platform.ts";
-import { problem } from "./support/shared.ts";
+import { problem, ROOTS_LINE } from "./support/shared.ts";
 
 const TASK_ID = "supplier-1042";
 const DONE = (status: string): string => `event: done\ndata: {"status":"${status}"}\n\n`;
@@ -32,11 +32,14 @@ async function start(
   });
   const logged: unknown[][] = [];
   const log = (level: string) => (message: string, details?: object) => {
-    logged.push([level, message, details]);
+    if (message !== ROOTS_LINE) logged.push([level, message, details]);
   };
   const logger = { debug: log("debug"), info: log("info"), warn: log("warn"), error: log("error") };
-  const { token, endpoint } = platform;
-  const sdk = connectedSdk({ token, endpoint, logger }, { ...TIMING, attempts: 2, firstWaitMs: 1, ...timing });
+  const { token, endpoint, trustedRootsFile } = platform;
+  const sdk = connectedSdk(
+    { token, endpoint, trustedRootsFile, logger },
+    { ...TIMING, attempts: 2, firstWaitMs: 1, ...timing },
+  );
   t.after(async () => {
     await sdk.close();
     await platform.stop();

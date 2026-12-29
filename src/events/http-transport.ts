@@ -6,14 +6,14 @@ import {
   DiscoveredEndpoint,
   FetchTransportError,
   InitializationError,
-  initialize,
   RESPONSE_MEDIA_TYPE,
 } from "@dualeai/hpke-http/browser";
 import type { DiscoveredKeyLease } from "@dualeai/hpke-http/browser";
-import wasm from "#wasm";
 import type { Config } from "../config.js";
 import { BusinessError, ConfigurationError, DualeAIConnectionError, DualeAIError } from "../exceptions.js";
 import { isPage, onWorkers } from "../runtime.js";
+import { keyRefusal } from "../trusted-roots.js";
+import type { TrustedRoots } from "../trusted-roots.js";
 import type { JsonValue } from "../types.js";
 import { VERSION } from "../version.js";
 import { lost, SEND_LESS } from "./transport.js";
@@ -22,7 +22,7 @@ import type { Service, Transport } from "./transport.js";
 /** Above it, the encryption answers as for a revoked credential. A service that accepts less answers 413. */
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 
-/** The public key of one service, which holds for some minutes. */
+/** The public key of one service, while its record allows. */
 interface ServiceKey {
   readonly source: DiscoveredEndpoint;
   lease: DiscoveredKeyLease | undefined;
@@ -31,7 +31,14 @@ interface ServiceKey {
 /** The service could not open the request: the credential is revoked, or its own key changed. It does not say which. */
 class UnopenedRequestError extends DualeAIConnectionError {}
 
+/** Where the keys come from, and the roots that must have signed them. */
+interface Trust {
+  readonly endpoint: string;
+  readonly roots: TrustedRoots;
+}
+
 export function httpTransport(config: Config): Transport {
+  // TODO: unlike the Python SDK, `sdk.close()` closes no key source: a pending key GET runs on until its time limit.
   const keys = new Map<Service, ServiceKey>();
   let clockGapMs = 0;
 
@@ -56,11 +63,12 @@ export function httpTransport(config: Config): Transport {
     throw outerFailure(response.status);
   }
 
-  async function keyOf(service: Service, signal: AbortSignal): Promise<ServiceKey> {
+  async function keyOf(service: Service, { endpoint, roots }: Trust, signal: AbortSignal): Promise<ServiceKey> {
     let key = keys.get(service);
     // On Workers, a request cannot wait for the connection of another request: only a key that arrived is shared.
     if (key === undefined || (onWorkers() && key.lease?.valid() !== true)) {
-      const source = new DiscoveredEndpoint(`${config.endpoint()}/${service}/v1/hpke`, { fetch: serviceFetch });
+      const url = `${endpoint}/${service}/v1/hpke`;
+      const source = new DiscoveredEndpoint(url, { fetch: serviceFetch, trustedRoots: [roots.text] });
       key = { source, lease: undefined };
       keys.set(service, key);
     }
@@ -70,16 +78,13 @@ export function httpTransport(config: Config): Transport {
 
   return {
     async send(service, request, signal) {
+      let trust: Trust | undefined;
       try {
-        // Before the exchange, so that a wrong setting sends nothing.
+        // Before the exchange, so that a wrong setting sends nothing. Reading the roots starts the encryption.
         const agentId = config.agentId();
+        trust = { endpoint: config.endpoint(), roots: await config.trustedRoots() };
         for (let last = false; ; last = true) {
-          const [token, key] = await Promise.all([
-            config.credentials.get(signal),
-            keyOf(service, signal),
-            // Bytes, or on Workers a compiled module. The encryption starts once for the process.
-            initialize(wasm),
-          ]);
+          const [token, key] = await Promise.all([config.credentials.get(signal), keyOf(service, trust, signal)]);
           // The service account supplied with an Agent has the ID of this Agent.
           const target = { tenantId: token.tenantId, agentId: agentId ?? token.identityId };
           const { method, path, body, lastEventId } = request(target);
@@ -107,7 +112,7 @@ export function httpTransport(config: Config): Transport {
         }
       } catch (error) {
         signal.throwIfAborted();
-        throw transportError(error);
+        throw transportError(error, trust);
       }
     },
     async put(url, part, signal) {
@@ -164,8 +169,8 @@ export function fromHex(text: string): Uint8Array<ArrayBuffer> {
 
 // Failures
 
-/** The public error of any failure of a request. */
-function transportError(error: unknown): DualeAIError {
+/** The public error of any failure of a request. `trust` is undefined until the roots are read. */
+function transportError(error: unknown, trust: Trust | undefined): DualeAIError {
   if (error instanceof DualeAIError) return error;
   if (error instanceof InitializationError) {
     const message =
@@ -174,6 +179,8 @@ function transportError(error: unknown): DualeAIError {
   }
   if (error instanceof FetchTransportError) {
     if (error.cause instanceof DualeAIError) return error.cause;
+    const refusal = trust === undefined ? undefined : keyRefusal(error, trust.endpoint, trust.roots);
+    if (refusal !== undefined) return refusal;
     if (error.statusCode !== undefined) return outerFailure(error.statusCode);
   }
   return lost("No answer came from Duale AI.", error);

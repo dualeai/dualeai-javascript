@@ -27,7 +27,9 @@ afterEach(async () => {
 });
 
 function open(token: string): Transport {
-  return httpTransport(resolveConfig({ endpoint: platform.endpoint, token }));
+  return httpTransport(
+    resolveConfig({ endpoint: platform.endpoint, trustedRootsFile: platform.trustedRootsFile, token }),
+  );
 }
 function send(to: Transport, path: string, changes?: Partial<OutgoingRequest>, signal = waiting): Promise<Response> {
   return to.send("http-bridge", () => ({ method: "GET", path, ...changes }), signal);
@@ -329,7 +331,8 @@ test("a request that a service finds too large gets an error that names the size
   // Duale AI gives no `status` in this answer.
   const json = { title: "Request Entity Too Large", detail: "too large", error_code: "REQUEST_BODY_TOO_LARGE" };
   platform.on("http-bridge", "POST", TASKS, () => ({ status: 413, json }));
-  const sdk = createSdk({ endpoint: platform.endpoint, token: platform.token, logger: quiet });
+  const { endpoint, token, trustedRootsFile } = platform;
+  const sdk = createSdk({ endpoint, token, trustedRootsFile, logger: quiet });
   await assert.rejects(sdk.ask("Compare the offers."), (error) => {
     assert.ok(error instanceof BusinessError);
     assert.match(error.message, /too large \(HTTP 413\).*"files"/);
@@ -362,7 +365,7 @@ test("no failure and no line of the log shows the token or the content of a requ
   const logger = { debug: write, info: write, warn: write, error: write };
   const failures: DualeAIError[] = [];
   async function fail(token: string): Promise<void> {
-    await using sdk = quickSdk({ token, endpoint: platform.endpoint }, { attempts: 2, crowdedWaitMs: 1 }, logger);
+    await using sdk = quickSdk({ ...platform, token }, { attempts: 2, crowdedWaitMs: 1 }, logger);
     failures.push(await failureOf(sdk.ask("a secret plan")));
   }
   platform.on("http-bridge", "POST", TASKS, () => ({ cut: true }));

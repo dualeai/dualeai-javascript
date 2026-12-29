@@ -27,7 +27,8 @@ let sdk: DualeAISDK;
 beforeEach(async () => {
   platform = await startPlatform();
   platform.on("http-bridge", "POST", TASKS, () => ({ status: 202 }));
-  sdk = createSdk({ token: platform.token, endpoint: platform.endpoint, logger: quiet });
+  const { token, endpoint, trustedRootsFile } = platform;
+  sdk = createSdk({ token, endpoint, trustedRootsFile, logger: quiet });
 });
 afterEach(async () => {
   await sdk.close();
@@ -235,7 +236,8 @@ test("two SDKs with one token each work for their own Agent", async () => {
   platform.on("http-bridge", "POST", REGISTRATION, () => ({ status: 202 }));
   platform.on("http-bridge", "POST", /\/tasks$/, () => ({ status: 202 }));
   const work = async (agentId: string): Promise<void> => {
-    await using own = createSdk({ token: platform.token, agentId, endpoint: platform.endpoint, logger: quiet });
+    const { token, endpoint, trustedRootsFile } = platform;
+    await using own = createSdk({ token, agentId, endpoint, trustedRootsFile, logger: quiet });
     declareTool(own);
     await own.ask("Read it.", { taskId: `task-of-${agentId}` });
     const files = [{ data: new Blob(["12 units"]), filename: "stock.txt" }];
@@ -559,7 +561,8 @@ test("close() ends what still waits and every later call, and stops no Task", as
   let task: AgentResponse;
   let waiting: Promise<string>;
   {
-    await using own = createSdk({ token: platform.token, endpoint: platform.endpoint, logger: quiet });
+    const { token, endpoint, trustedRootsFile } = platform;
+    await using own = createSdk({ token, endpoint, trustedRootsFile, logger: quiet });
     task = await own.ask("Say hello.", { taskId: "order-1042" });
     waiting = task.result();
     waiting.catch(() => undefined);
@@ -598,6 +601,7 @@ test("a person delegates a Task to the Agent that the page names, and offers no 
     tenantId: "acme",
     agentId: "stock-desk",
     endpoint: platform.endpoint,
+    trustedRootsFile: platform.trustedRootsFile,
     logger: quiet,
   });
   platform.on("http-bridge", "POST", /\/tasks$/, () => ({ status: 202 }));

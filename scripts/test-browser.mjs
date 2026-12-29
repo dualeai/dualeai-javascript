@@ -1,12 +1,13 @@
 // Opens tests/browser/page.html in the Chrome and the Safari of this computer. There, a person signs in and asks with the
-// built SDK. The page sends back what it read, so nothing drives the browser.
+// built SDK. The page sends back what it read, so nothing drives the browser. A page reads no file: its module of
+// Duale AI's roots holds the root of the test platform instead.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startPlatform } from "../tests/support/platform.ts";
+import { SHIPPED_ROOT_MODULE, startPlatform } from "../tests/support/platform.ts";
 
 const platform = await startPlatform();
 platform.on("http-bridge", "POST", /\/agents\/stock-desk\/tasks$/, () => ({ status: 202 }));
@@ -25,7 +26,8 @@ platform.intercept(({ url, method, body }) => {
     return { status: 204 };
   }
   const type = pathname.endsWith(".html") ? "text/html" : "text/javascript";
-  return { status: 200, headers: { "content-type": type }, body: readFileSync(`.${pathname}`, "utf8") };
+  const file = pathname === "/root.js" ? SHIPPED_ROOT_MODULE : readFileSync(`.${pathname}`, "utf8");
+  return { status: 200, headers: { "content-type": type }, body: file };
 });
 
 async function check(name, open) {

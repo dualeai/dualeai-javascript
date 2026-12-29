@@ -64,7 +64,7 @@ export class BusinessError extends DualeAIError {}
  * `taskId` of this error. Otherwise, correct what the message names, such as the clock of the machine.
  */
 export class DualeAIConnectionError extends DualeAIError {}
-/** A setting is missing or refused. */
+/** A setting is missing or refused, or the SDK cannot trust or read the key of the endpoint. */
 export class ConfigurationError extends DualeAIError {}
 /**
  * The Task failed, and `code` says why. It never runs again: use a new `taskId`, or continue it with `next()`, unless it

@@ -16,6 +16,13 @@ upgrade:
 build:
 	node scripts/build.mjs
 
+# The roots that the SDK trusts by default. Only this target writes them: `roots` is the folder with one *.public.pem
+# file for each root. The build ships the file only when it holds PEM public key blocks and nothing else.
+roots_file = resources/trusted_roots.pem
+sync-roots:
+	@test -n "$(roots)" || { echo 'Give the folder of the root public keys: make sync-roots roots=<folder>' >&2; exit 2; }
+	cat "$(roots)"/*.public.pem > $(roots_file).tmp && mv $(roots_file).tmp $(roots_file) || { rm -f $(roots_file).tmp; exit 1; }
+
 test: test-static test-func
 
 test-static: build

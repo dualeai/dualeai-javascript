@@ -14,7 +14,7 @@ import { connectedSdk } from "../dist/sdk.js";
 import type { Schema, ToolContext } from "../dist/types.js";
 import { block } from "./support/live-task.ts";
 import { startPlatform, TASKS, type Answer } from "./support/platform.ts";
-import { problem, timersLeft, until } from "./support/shared.ts";
+import { problem, ROOTS_LINE, timersLeft, until } from "./support/shared.ts";
 
 const TASK = "task-000000000001";
 const STOCK = z.object({ sku: z.string() });
@@ -91,12 +91,12 @@ async function start(timing: Partial<Timing> = {}) {
   const write =
     (level: string) =>
     (message: string, details: object = {}) => {
-      logged.push({ level, message, details });
+      if (message !== ROOTS_LINE) logged.push({ level, message, details });
     };
   const logger = { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") };
-  const { token, endpoint } = platform;
+  const { token, endpoint, trustedRootsFile } = platform;
   const waits = { ...TIMING, firstWaitMs: 1, lastWaitMs: 2, crowdedWaitMs: 1, closeMs: 1_000, ...timing };
-  const sdk = connectedSdk({ token, endpoint, logger }, waits);
+  const sdk = connectedSdk({ token, endpoint, trustedRootsFile, logger }, waits);
   stops.push(async () => {
     await sdk.close();
     await platform.stop();

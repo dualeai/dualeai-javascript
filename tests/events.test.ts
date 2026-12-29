@@ -434,7 +434,8 @@ describe("the events of a Task", () => {
 
   it("go on after the last one when the connection is cut, whatever the way", async (t: TestContext) => {
     const platform = await startPlatform();
-    const transport = httpTransport(resolveConfig({ endpoint: platform.endpoint, token: platform.token }));
+    const { endpoint, token, trustedRootsFile } = platform;
+    const transport = httpTransport(resolveConfig({ endpoint, token, trustedRootsFile }));
     t.after(() => platform.stop());
     const arrived = Promise.withResolvers<undefined>();
     async function* broken() {

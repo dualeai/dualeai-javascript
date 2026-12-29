@@ -48,6 +48,9 @@ in a test, issue, log, or fixture.
 API contract. Open an issue that describes the contract change; maintainers update the
 generated set.
 
+**Do not hand-edit `resources/trusted_roots.pem`.** It holds the roots that the SDK
+trusts by default. Maintainers write it with `make sync-roots`.
+
 **Every lint suppression carries a reason.** Fix the issue instead of disabling a
 rule for the repository. A local suppression is acceptable only when its comment says
 why the rule does not apply.

@@ -9,7 +9,7 @@ import { inspect } from "node:util";
 import { DualeAIAuthError, fromPath, LibraryUploadError } from "dualeai";
 import type { DualeAISDK, FileInput } from "dualeai";
 import type { Attachment } from "../dist/models/attachment.types.js";
-import { nowhere, startPlatform, TASKS } from "./support/platform.ts";
+import { nowhere, SHIPPED_ROOT_MODULE, startPlatform, TASKS } from "./support/platform.ts";
 import type { Answer, Platform, Received } from "./support/platform.ts";
 import { problem, quickSdk } from "./support/shared.ts";
 
@@ -687,6 +687,8 @@ test("a page hashes the same, one file at a time, and says that it has no disk",
     cpSync(new URL("../dist", import.meta.url), join(copy, "dist"), { recursive: true });
     cpSync(new URL("../package.json", import.meta.url), join(copy, "package.json"));
     symlinkSync(new URL("../node_modules", import.meta.url), join(copy, "node_modules"));
+    // A page reads no root file: the copy ships the root of the platform.
+    writeFileSync(join(copy, "dist/shipped-roots.js"), SHIPPED_ROOT_MODULE);
     const getBuiltinModule = process.getBuiltinModule.bind(process);
     const digest = crypto.subtle.digest.bind(crypto.subtle);
     let page: typeof import("dualeai");
@@ -695,14 +697,20 @@ test("a page hashes the same, one file at a time, and says that it has no disk",
     try {
       Object.defineProperty(process, "getBuiltinModule", { value: undefined, configurable: true, writable: true });
       page = (await import(pathToFileURL(join(copy, "dist/index.js")).href)) as typeof page;
+      const files = ["a", "b", "c"].map((text) => new File([text.repeat(PART_BYTES + 1)], `${text}.txt`));
+      const contents = await Promise.all(files.map(async (one) => Buffer.from(await one.arrayBuffer())));
       crypto.subtle.digest = async (algorithm, data) => {
+        // Only the hashes of the files count: the SDK hashes other data too, such as its roots.
+        const bytes = ArrayBuffer.isView(data)
+          ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+          : Buffer.from(data);
+        if (!contents.some((content) => content.equals(bytes))) return digest(algorithm, data);
         now += 1;
         most = Math.max(most, now);
         await new Promise((resolve) => setTimeout(resolve, 5));
         now -= 1;
         return digest(algorithm, data);
       };
-      const files = ["a", "b", "c"].map((text) => new File([text.repeat(PART_BYTES + 1)], `${text}.txt`));
       // The Library checks each hash.
       const own = page.createSdk({ token: platform.token, endpoint: platform.endpoint });
       await own.libraries.upload(LIBRARY, files);

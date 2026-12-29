@@ -26,7 +26,8 @@ let sdk: DualeAISDK;
 beforeEach(async () => {
   platform = await startPlatform();
   platform.on("http-bridge", "POST", TASKS, () => ({ status: 202 }));
-  sdk = createSdk({ token: platform.token, endpoint: platform.endpoint, logger: quiet });
+  const { token, endpoint, trustedRootsFile } = platform;
+  sdk = createSdk({ token, endpoint, trustedRootsFile, logger: quiet });
 });
 afterEach(async () => {
   await sdk.close();

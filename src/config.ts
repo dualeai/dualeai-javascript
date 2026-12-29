@@ -6,6 +6,8 @@ import type { CredentialProvider } from "./platform-token.js";
 import { checkOptions } from "./result-schema.js";
 import { isPage, readEnv } from "./runtime.js";
 import { isPlain } from "./tools/serialization.js";
+import { fileRoots, shippedRoots } from "./trusted-roots.js";
+import type { RootsFile, TrustedRoots } from "./trusted-roots.js";
 import type { Logger, SDKOptions, SignIn, SignInOptions } from "./types.js";
 import { isObject } from "./wire.js";
 
@@ -18,6 +20,8 @@ export interface Config {
   readonly credentials: CredentialProvider;
   /** The Agent that does the Tasks. Undefined for the ID of the token's service account. */
   agentId(): string | undefined;
+  /** Read at the first call, kept once accepted. */
+  trustedRoots(): Promise<TrustedRoots>;
 }
 
 /** Throws at once for a wrong option. What comes from the environment is read, and refused, at the first call. */
@@ -25,25 +29,49 @@ export function resolveConfig(options: SDKOptions | SignInOptions | undefined): 
   // Without the inherited options: another package that changes `Object.prototype` never chooses where the token goes.
   const own: Record<string, unknown> = { __proto__: null, ...options };
   const isPerson = "signIn" in own;
-  const names = [...(isPerson ? ["signIn", "tenantId"] : ["token"]), "agentId", "endpoint", "logger"];
+  const names = [
+    ...(isPerson ? ["signIn", "tenantId"] : ["token"]),
+    "agentId",
+    "endpoint",
+    "trustedRootsFile",
+    "logger",
+  ];
   checkOptions("createSdk()", options, names);
   if (options !== undefined && !isPlain(options)) {
     // The token of a class getter would be dropped in silence, and the one of the environment would act instead.
     throw new TypeError(`createSdk() takes its options in a plain object: { ${names.join(", ")} }.`);
   }
 
-  const endpoint = endpointOf(own["endpoint"]);
+  const rootsFile = rootsFileOf(own["trustedRootsFile"]);
+  const endpoint = endpointOf(own["endpoint"], rootsFile);
   const log = loggerOf(own["logger"]);
+  const trustedRoots = rootsOf(rootsFile, log);
   if (isPerson) {
     const person = personOf(own);
-    return { endpoint, log, credentials: personCredentials(endpoint, person, log), agentId: () => person.agentId };
+    const credentials = personCredentials(endpoint, person, log);
+    return { endpoint, log, credentials, agentId: () => person.agentId, trustedRoots };
   }
-  return { endpoint, log, credentials: serviceCredentials(endpoint, tokenOf(own), log), agentId: agentOf(own) };
+  return {
+    endpoint,
+    log,
+    credentials: serviceCredentials(endpoint, tokenOf(own), log),
+    agentId: agentOf(own),
+    trustedRoots,
+  };
 }
 
-function endpointOf(option: unknown): () => string {
+function endpointOf(option: unknown, rootsFile: () => RootsFile | null): () => string {
   if (option === undefined) {
-    return () => checkEndpoint(readEnv("DUALEAI_ENDPOINT") ?? DEFAULT_ENDPOINT, "DUALEAI_ENDPOINT");
+    return () => {
+      const address = readEnv("DUALEAI_ENDPOINT");
+      if (address !== undefined) return checkEndpoint(address, "DUALEAI_ENDPOINT");
+      // The roots of a file are those of another installation: the token must not go to Duale AI's own address.
+      const file = rootsFile();
+      if (file === null) return DEFAULT_ENDPOINT;
+      throw wrong(
+        `${file.setting} is set, so set "endpoint" or DUALEAI_ENDPOINT too, to the address of the same installation of Duale AI.`,
+      );
+    };
   }
   const address = checkEndpoint(option, '"endpoint"');
   return () => address;
@@ -55,6 +83,51 @@ function checkEndpoint(value: unknown, name: string): string {
   }
   // The value can hold a password, so the message does not quote it.
   throw wrong(`${name} takes an https address and nothing after it, such as "${DEFAULT_ENDPOINT}".`);
+}
+
+function rootsFileOf(option: unknown): () => RootsFile | null {
+  if (option !== undefined) {
+    const file = { setting: '"trustedRootsFile"', path: checkPath(option, '"trustedRootsFile"') };
+    return () => file;
+  }
+  return () => {
+    const path = readEnv("DUALEAI_TRUSTED_ROOTS_FILE");
+    if (path === undefined) return null;
+    return { setting: "DUALEAI_TRUSTED_ROOTS_FILE", path: checkPath(path, "DUALEAI_TRUSTED_ROOTS_FILE") };
+  };
+}
+/** The form of a service token, which no name of a root file has: it holds neither a dot nor a folder. */
+const SERVICE_TOKEN = /^dualeai_[A-Za-z0-9_-]+$/;
+
+/** The errors that name the file print its path, so neither the text of a key nor a token passes as one. */
+function checkPath(value: unknown, name: string): string {
+  if (typeof value === "string" && SERVICE_TOKEN.test(value)) {
+    throw wrong(
+      `${name} holds a service token, not the path of a file. Give the path of the root public key file of an installation of Duale AI.`,
+    );
+  }
+  if (typeof value === "string" && value !== "" && !/-----|[\r\n]/.test(value)) return value;
+  throw wrong(`${name} takes the path of the root public key file of an installation of Duale AI, not its text.`);
+}
+function rootsOf(rootsFile: () => RootsFile | null, log: Logger): () => Promise<TrustedRoots> {
+  let roots: Promise<TrustedRoots> | undefined;
+  async function read(): Promise<TrustedRoots> {
+    const file = rootsFile();
+    const trusted = await (file === null ? shippedRoots() : fileRoots(file));
+    log.debug("The SDK uses only the keys that these roots signed", {
+      trustedRoots: trusted.fingerprints,
+      file: trusted.file?.path ?? null,
+    });
+    return trusted;
+  }
+  return () => {
+    // A file that is repaired is read again at the next call.
+    roots ??= read().catch((error: unknown) => {
+      roots = undefined;
+      throw error;
+    });
+    return roots;
+  };
 }
 
 function tokenOf(own: Record<string, unknown>): () => string {

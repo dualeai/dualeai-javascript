@@ -37,7 +37,8 @@ beforeEach(async () => {
   const lines: string[] = (logged = []);
   const write = (level: string) => () => void lines.push(level);
   const log = { debug: write("debug"), info: () => undefined, warn: write("warn"), error: write("error") };
-  const transport = httpTransport(resolveConfig({ endpoint: platform.endpoint, token: platform.token }));
+  const { endpoint, token, trustedRootsFile } = platform;
+  const transport = httpTransport(resolveConfig({ endpoint, token, trustedRootsFile }));
   context = { transport, timing, log, closed: new AbortController().signal };
   host = toolHost(context);
   declare("lookup_stock");

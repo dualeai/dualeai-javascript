@@ -48,6 +48,12 @@ export interface SDKOptions {
    * own address.
    */
   endpoint?: string | undefined;
+  /**
+   * The path of the root public key file that your administrator gives you, when Duale AI runs in your own
+   * infrastructure. It replaces Duale AI's own roots, so set `endpoint` too. Default: `DUALEAI_TRUSTED_ROOTS_FILE`,
+   * then Duale AI's own roots. It needs a file system.
+   */
+  trustedRootsFile?: string | undefined;
   /** Default: warnings and errors go to `console`. */
   logger?: Logger | undefined;
 }
@@ -63,6 +69,7 @@ export interface SignInOptions {
   tenantId: string;
   agentId: string;
   endpoint?: string | undefined;
+  trustedRootsFile?: string | undefined;
   logger?: Logger | undefined;
 }
 /** @experimental See {@link SignInOptions}. */
