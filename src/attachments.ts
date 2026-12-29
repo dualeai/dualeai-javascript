@@ -211,12 +211,12 @@ function nameFile(
     throw new TypeError(`${where}.data is not a Blob or a Uint8Array.`);
   }
   checkDescription(description, where);
-  // A `Blob` copies the bytes: what the program does with them later changes nothing here.
+  // A `Blob` copies the bytes: a later change to them does nothing here.
   const source = data instanceof Blob ? data : new Blob([data as ArrayBufferView<ArrayBuffer>]);
   return { filename: nameOf(filename, where), description, source };
 }
 
-/** The last part of a path, whichever computer wrote it: a folder never leaves the program. */
+/** The last part of a path, whichever computer wrote it: a folder is never sent. */
 function nameOf(path: unknown, where: string): string {
   const name = typeof path === "string" ? path.split(/[\\/]/).findLast((part) => part !== "") : undefined;
   if (name === undefined) throw new TypeError(`${where} has no filename.`);

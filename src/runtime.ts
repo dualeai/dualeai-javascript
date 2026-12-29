@@ -1,5 +1,5 @@
-// What differs from one place to another. A built-in module of Node is asked for while the program runs: an import
-// would break the same file in a page.
+// What differs from one place to another. A built-in module of Node is asked for at run time: an import would break the
+// same file in a page.
 
 /** `node:fs`, as far as the SDK uses it. */
 interface NodeFs {
@@ -42,7 +42,7 @@ export function onWorkers(): boolean {
   return globals.navigator?.userAgent === "Cloudflare-Workers";
 }
 
-/** A page, or a web worker of a page: whoever visits it can read what the program holds. */
+/** A page, or a web worker of a page: whoever visits it can read all that it holds. */
 export function isPage(): boolean {
   // Every worker of a page has this function, also the one that cannot use it.
   return globals.window?.document !== undefined || (typeof globals.importScripts === "function" && !onWorkers());

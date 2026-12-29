@@ -8,7 +8,7 @@ execFileSync("npx", ["tsc"], { stdio: "inherit" });
 const { version } = JSON.parse(readFileSync("package.json", "utf8"));
 writeFileSync("dist/version.js", `export const VERSION = ${JSON.stringify(version)};\n`);
 
-// The file travels inside JavaScript, so that a program bundled to one file still finds it. Workers do not compile
+// The file travels inside JavaScript, so that a bundle of one file still finds it. Workers do not compile
 // WebAssembly while they run: there it must arrive as an import, which the tool that deploys compiles.
 const wasm = "node_modules/@dualeai/hpke-http/_wasm/browser/hpke_http_wasm_bg.wasm";
 copyFileSync(wasm, "dist/hpke.wasm");

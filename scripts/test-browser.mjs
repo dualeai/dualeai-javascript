@@ -43,8 +43,8 @@ try {
   await check("Chrome", (page) => {
     const profile = mkdtempSync(join(tmpdir(), "dualeai-"));
     const options = ["--headless=new", "--no-first-run", "--use-mock-keychain", `--user-data-dir=${profile}`];
-    const program = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-    const chrome = spawn(program, [...options, page], { stdio: "ignore" });
+    const executable = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    const chrome = spawn(executable, [...options, page], { stdio: "ignore" });
     const closed = once(chrome, "close");
     return async () => {
       chrome.kill();
