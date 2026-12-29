@@ -30,7 +30,7 @@ const logger: Logger = {
   },
   error: () => undefined,
 };
-function agent(token: string): CredentialProvider {
+function serviceAccount(token: string): CredentialProvider {
   return resolveConfig({ endpoint: platform.endpoint, token, logger }).credentials;
 }
 function person(getCredential: () => Promise<SignInCredential>): CredentialProvider {
@@ -48,7 +48,7 @@ function signedIn(): Promise<SignInCredential> {
 function bodyOf(request: OuterRequest | undefined): Record<string, unknown> {
   return JSON.parse(Buffer.from(request?.body ?? []).toString()) as Record<string, unknown>;
 }
-/** Moves the clock of the program, which `Date.now()` and `performance.now()` both read. */
+/** Moves the clock of the process, which `Date.now()` and `performance.now()` both read. */
 function clock(t: TestContext): (ms: number) => void {
   let ahead = 0;
   const [date, monotonic] = [Date.now.bind(Date), performance.now.bind(performance)];
@@ -82,33 +82,29 @@ test("the secret is the one that the Python SDK computes from the same keys", as
     body: JSON.stringify({
       psk_id: "ab".repeat(64),
       issuer_public_key: issuer,
-      identity: "agent:stock-desk",
+      identity: "service_account:stock-desk",
       tenant_id: "acme",
       assurance_level: "aal2",
       valid_until: new Date(Date.now() + HOUR).toISOString(),
     }),
   }));
-  const token = await agent(platform.token).get(waiting);
+  const token = await serviceAccount(platform.token).get(waiting);
   assert.equal(token.psk, "dualeai_6022dc966a28a0bcb0989f498d97424aa6fba22d096906b5aa50cc5a77fea81d");
   assert.equal(token.pskId, "ab".repeat(64));
 });
 
-test("an API token says alone whom it acts for", async () => {
-  const { caller } = await agent(platform.token).get(waiting);
-  assert.deepEqual(caller, { tenantId: "acme", agentId: "stock-desk", tasksPath: "/v1/hpke/tasks" });
+test("a service token says alone whom it acts for", async () => {
+  const { tenantId, identityId } = await serviceAccount(platform.token).get(waiting);
+  assert.deepEqual([tenantId, identityId], ["acme", "stock-desk"]);
   const [request] = platform.outer;
   assert.equal(request?.headers["authorization"], `Bearer ${platform.token}`);
   assert.equal(request.headers["content-type"], "application/json");
   assert.deepEqual(Object.keys(bodyOf(request)), ["client_public_key"]);
 });
 
-test("a person proves each request of the exchange, and acts on the Agent of the options", async () => {
-  const { caller } = await person(signedIn).get(waiting);
-  assert.deepEqual(caller, {
-    tenantId: "acme",
-    agentId: "stock-desk",
-    tasksPath: "/v1/hpke/tenants/acme/agents/stock-desk/tasks",
-  });
+test("a person proves each request of the exchange, and acts in the Tenant of the options", async () => {
+  const { tenantId } = await person(signedIn).get(waiting);
+  assert.equal(tenantId, "acme");
   const url = "https://platform.test/profile/v1/raw/platform-token";
   assert.deepEqual(
     platform.outer.map(({ headers }) => [headers["authorization"], headers["dpop"]]),
@@ -122,8 +118,8 @@ test("a person proves each request of the exchange, and acts on the Agent of the
   assert.deepEqual(first, second);
 });
 
-test("every SDK object of one API token shares one exchange, and each person has their own", async () => {
-  const [one, other] = [agent(platform.token), agent(platform.token)];
+test("every SDK object of one service token shares one exchange, and each person has their own", async () => {
+  const [one, other] = [serviceAccount(platform.token), serviceAccount(platform.token)];
   const tokens = await Promise.all(Array.from({ length: 50 }, () => [one.get(waiting), other.get(waiting)]).flat());
   assert.equal(new Set(tokens.map(({ pskId }) => pskId)).size, 1);
   assert.equal(platform.outer.length, 1);
@@ -134,7 +130,7 @@ test("every SDK object of one API token shares one exchange, and each person has
 
 test("a credential near its end is renewed by one call, while the others use it", async (t: TestContext) => {
   const advance = clock(t);
-  const credentials = agent(platform.token);
+  const credentials = serviceAccount(platform.token);
   const first = await credentials.get(waiting);
   advance(MINUTE);
   assert.equal((await credentials.get(waiting)).pskId, first.pskId);
@@ -148,7 +144,7 @@ test("a credential near its end is renewed by one call, while the others use it"
 
 test("while a renewal fails, the credential is used to its end, with one try and one warning a minute", async (t: TestContext) => {
   const advance = clock(t);
-  const credentials = agent(platform.token);
+  const credentials = serviceAccount(platform.token);
   const first = await credentials.get(waiting);
   platform.intercept(() => refused(503, "SERVICE_UNAVAILABLE", "Try again"));
   advance(8 * HOUR - 10 * MINUTE);
@@ -169,7 +165,7 @@ test("while a renewal fails, the credential is used to its end, with one try and
 
 test("a renewal that gets no answer holds no call for its whole limit, and still serves the next ones", async (t: TestContext) => {
   const advance = clock(t);
-  const credentials = agent(platform.token);
+  const credentials = serviceAccount(platform.token);
   const first = await credentials.get(waiting);
   const gate = Promise.withResolvers<undefined>();
   platform.intercept(() => gate.promise);
@@ -191,12 +187,11 @@ test("a renewal that gets no answer holds no call for its whole limit, and still
   assert.deepEqual([platform.outer.length, warnings.length], [2, 1]);
 });
 
-test("a refused API token is an error of the token, with the words of the platform", async () => {
-  platform.intercept(() => refused(403, "AUTHORIZATION_FAILED", "Not accepted"));
-  await assert.rejects(agent(platform.token).get(waiting), (error) => {
+test("a refused service token keeps the words of Duale AI", async () => {
+  await assert.rejects(serviceAccount("dualeai_not_a_token_of_this_platform").get(waiting), (error) => {
     assert.ok(error instanceof DualeAIAuthError);
-    assert.deepEqual([error.code, error.retryable], ["AUTHORIZATION_FAILED", false]);
-    assert.match(error.message, /Not accepted/);
+    assert.deepEqual([error.code, error.retryable], ["AUTHENTICATION_FAILED", false]);
+    assert.match(error.message, /Service token is not valid/);
     return true;
   });
 });
@@ -257,7 +252,7 @@ test("a sign-in that gives nothing is refused too, and is not taken for an outag
 test("an answer that is no credential is an error that names the place and not the value", async () => {
   for (const body of ['{"psk_id":"a-wrong-value"}', "<p>a-wrong-value</p>"]) {
     platform.intercept(() => ({ status: 201, body }));
-    await assert.rejects(agent(platform.token).get(waiting), (error) => {
+    await assert.rejects(serviceAccount(platform.token).get(waiting), (error) => {
       assert.ok(error instanceof DualeAIConnectionError, inspect(error));
       assert.match(error.message, /the credential/);
       assert.equal(error.retryable, false);
@@ -270,7 +265,7 @@ test("an answer that is no credential is an error that names the place and not t
 test("an exchange goes on when a call that waits for it is given up", async (t: TestContext) => {
   const gate = Promise.withResolvers<undefined>();
   platform.intercept(() => gate.promise);
-  const credentials = agent(platform.token);
+  const credentials = serviceAccount(platform.token);
   const reason = new Error("the visitor left");
   const leaving = new AbortController();
   const givenUp = credentials.get(leaving.signal);
@@ -279,6 +274,6 @@ test("an exchange goes on when a call that waits for it is given up", async (t: 
   leaving.abort(reason);
   await assert.rejects(givenUp, (error) => error === reason);
   gate.resolve(undefined);
-  assert.equal((await patient).caller.agentId, "stock-desk");
+  assert.equal((await patient).identityId, "stock-desk");
   assert.equal(platform.outer.length, 1);
 });

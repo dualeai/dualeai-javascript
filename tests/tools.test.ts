@@ -13,7 +13,7 @@ import { bridgeBridgeToolResultsRequestSchema } from "../dist/models/bridge.zod.
 import { connectedSdk } from "../dist/sdk.js";
 import type { Schema, ToolContext } from "../dist/types.js";
 import { block } from "./support/live-task.ts";
-import { startPlatform, type Answer } from "./support/platform.ts";
+import { startPlatform, TASKS, type Answer } from "./support/platform.ts";
 import { problem, timersLeft, until } from "./support/shared.ts";
 
 const TASK = "task-000000000001";
@@ -56,7 +56,7 @@ async function start(timing: Partial<Timing> = {}) {
     more.resolve(undefined);
     more = Promise.withResolvers();
   }
-  platform.on("http-bridge", "GET", /^\/v1\/hpke\/tasks\//, ({ headers }) => {
+  platform.on("http-bridge", "GET", new RegExp(`^${TASKS}/`), ({ headers }) => {
     const replaced = instead.stream.shift();
     if (replaced !== undefined) return replaced;
     const cut = Promise.withResolvers<never>();
@@ -78,7 +78,7 @@ async function start(timing: Partial<Timing> = {}) {
     return { events: { [Symbol.asyncIterator]: () => events } };
   });
   platform.on("http-bridge", "POST", /registration$/, () => ({ status: 202 }));
-  platform.on("http-bridge", "POST", "/v1/hpke/tasks", ({ body }) => {
+  platform.on("http-bridge", "POST", TASKS, ({ body }) => {
     if ((body as { type: string }).type !== "tool_results") return { status: 202 };
     const replaced = instead.result.shift();
     if (replaced !== undefined) return replaced;
@@ -136,7 +136,7 @@ async function start(timing: Partial<Timing> = {}) {
     },
   };
 }
-// A test that fails leaves its Task open, and the program would wait for the end of it.
+// A test that fails leaves its Task open, and the process would wait for the end of it.
 const stops: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const stop of stops.splice(0)) await stop();
@@ -620,7 +620,7 @@ test("two calls that the model gave the same ID both run, since their time limit
   assert.deepEqual(received, ["sku-1", "sku-2"]);
 });
 
-test("a program that starts again runs the calls that are still in time, not the others", async () => {
+test("a process that starts again runs the calls that are still in time, not the others", async () => {
   const duale = await start();
   // Duale AI tells its time in whole seconds.
   duale.call({ id: "before", inMs: -2_000 });
@@ -651,13 +651,16 @@ test("the calls are served through lost connections, however long they last", as
   assert.equal(runs, 2);
 });
 
-test("a stream that is refused is told once in the log, and the program goes on", async () => {
+test("a stream that is refused is told once in the log, and the SDK goes on", async () => {
   const duale = await start();
   duale.sdk.tool(LOOKUP, () => "ran");
-  duale.instead.stream.push({ status: 403, json: problem(403, "AUTHORIZATION_FAILED", "The token was revoked.") });
+  duale.instead.stream.push({
+    status: 403,
+    json: problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request."),
+  });
   await duale.serve();
   await until(() => duale.logged.length === 1);
-  // The same Task can be delegated again, with a token that works.
+  // The same Task can be delegated again, once the permission is back.
   await duale.serve();
   duale.call({});
   await until(() => duale.results.length === 1);
@@ -679,7 +682,7 @@ test("an answer is sent again after a lost connection, and the function does not
   duale.end();
   assert.equal(runs, 1);
   assert.deepEqual(duale.results, [{ type: "success", tool_call_id: "call-1", output: { result: 1 } }]);
-  const [handedOver, ...answers] = duale.sent().filter(({ path }) => path === "/v1/hpke/tasks");
+  const [handedOver, ...answers] = duale.sent().filter(({ path }) => path === TASKS);
   assert.ok(handedOver !== undefined);
   assert.equal(new Set(answers.map(({ body }) => JSON.stringify(body))).size, 1);
 });
@@ -744,7 +747,7 @@ test("the calls of a Task run side by side, and one that fails does not touch th
   ]);
 });
 
-test("a call for a Tool of the platform is left alone, and one for a Tool of another program is told", async () => {
+test("a call for a Tool of the platform is left alone, and one for a Tool of another SDK Tool Host is told", async () => {
   const duale = await start();
   duale.sdk.tool(LOOKUP, () => "ran");
   await duale.serve();
@@ -764,18 +767,18 @@ test("a call for a Tool of the platform is left alone, and one for a Tool of ano
   );
 });
 
-test("a program without Tools reads no Task and offers nothing", async () => {
+test("without a Tool, the SDK reads no Task and offers nothing", async () => {
   const duale = await start();
   await duale.serve();
   await duale.sdk.close();
   assert.equal(duale.streams(), 0);
   assert.deepEqual(
     duale.sent().map(({ path }) => path),
-    ["/v1/hpke/tasks"],
+    [TASKS],
   );
 });
 
-test("nothing is left running once the Tasks ended, so the program can end by itself", async () => {
+test("nothing is left running once the Tasks ended, so the process can end by itself", async () => {
   // Without a connection, whose timers belong to the runtime.
   const left = await timersLeft(async (running) => {
     const sdk = createMockSdk((task) => task.callTool("lookup_stock", { sku: "sku-1" }));
@@ -832,6 +835,10 @@ test("close() answers in the place of a function that does not finish", async ()
   const reason: unknown = signals[0]?.reason;
   assert.ok(reason instanceof DOMException && reason.name === "AbortError");
   assert.deepEqual(duale.results, [
-    { type: "error", tool_call_id: "call-1", message: "AbortError: The program stopped before this function ended." },
+    {
+      type: "error",
+      tool_call_id: "call-1",
+      message: "AbortError: The SDK Tool Host stopped before this function ended.",
+    },
   ]);
 });

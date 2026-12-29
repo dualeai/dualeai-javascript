@@ -3,6 +3,7 @@ import type { Context } from "./context.js";
 import { call, followTask, publicError, taskFailure } from "./events/client.js";
 import type { TaskEnd } from "./events/client.js";
 import { textSteps } from "./events/text.js";
+import { tasksPath } from "./events/transport.js";
 import { TaskStoppedError } from "./exceptions.js";
 import type { Attachment } from "./models/attachment.types.js";
 import type { BridgeTaskContinueRequest, BridgeTaskCreateRequest, BridgeTaskResult } from "./models/bridge.types.js";
@@ -72,7 +73,7 @@ export async function handOver(
   // Written again, since the default deadline is counted from here: sending the files can take minutes.
   const body = request(attachments);
   // The Task ID makes two sendings one Task.
-  await call(context, "http-bridge", ({ tasksPath }) => ({ method: "POST", path: tasksPath, body }), {
+  await call(context, "http-bridge", (target) => ({ method: "POST", path: tasksPath(target), body }), {
     read: null,
     taskId,
     signal,
@@ -161,7 +162,7 @@ export function agentResponse<T>(shared: Shared, taskId: string, reader: ResultR
       const { accepted_at } = await call(
         context,
         "http-bridge",
-        ({ tasksPath }) => ({ method: "POST", path: `${tasksPath}/${taskId}/stop`, body: { reason } }),
+        (target) => ({ method: "POST", path: `${tasksPath(target)}/${taskId}/stop`, body: { reason } }),
         { read, taskId, signal: signalOf("stop()", options) },
       );
       return { taskId, acceptedAt: new Date(accepted_at) };

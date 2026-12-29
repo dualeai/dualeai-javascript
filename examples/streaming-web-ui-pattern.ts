@@ -1,4 +1,4 @@
-// Keeps the text and the status of an answer apart, as a screen shows them. Needs DUALEAI_TOKEN.
+// Keeps the text and the status of an answer apart, as a screen shows them. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createSdk, DualeAIError, TaskStoppedError } from "dualeai";
 
 interface View {

@@ -1,6 +1,6 @@
-// Every request to Duale AI and to its file storage leaves the program here. What a service reads travels inside an
-// encrypted request (HPKE, RFC 9180), so that whoever stands on the way sees neither its path nor its content. Files,
-// and the exchange of the credential (`platform-token.ts`), use HTTPS alone.
+// Sends every request to Duale AI and to its file storage. What a service reads travels inside an encrypted request
+// (HPKE, RFC 9180), so that whoever stands on the way sees neither its path nor its content. Files, and the exchange of
+// the credential (`platform-token.ts`), use HTTPS alone.
 import {
   createHpkeFetch,
   DiscoveredEndpoint,
@@ -71,14 +71,18 @@ export function httpTransport(config: Config): Transport {
   return {
     async send(service, request, signal) {
       try {
+        // Before the exchange, so that a wrong setting sends nothing.
+        const agentId = config.agentId();
         for (let last = false; ; last = true) {
           const [token, key] = await Promise.all([
             config.credentials.get(signal),
             keyOf(service, signal),
-            // Bytes, or on Workers a compiled module. The encryption starts once for the program.
+            // Bytes, or on Workers a compiled module. The encryption starts once for the process.
             initialize(wasm),
           ]);
-          const { method, path, body, lastEventId } = request(token.caller);
+          // The service account supplied with an Agent has the ID of this Agent.
+          const target = { tenantId: token.tenantId, agentId: agentId ?? token.identityId };
+          const { method, path, body, lastEventId } = request(target);
           const headers = {
             ...(body !== undefined && { "content-type": "application/json" }),
             ...(lastEventId !== undefined && { "last-event-id": lastEventId }),

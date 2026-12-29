@@ -8,16 +8,14 @@ import { z } from "zod";
 import { TIMING } from "../dist/context.js";
 import { connectedSdk } from "../dist/sdk.js";
 import { block, timestamp } from "./support/live-task.ts";
-import { startPlatform, type Platform } from "./support/platform.ts";
+import { startPlatform, TASKS, type Platform } from "./support/platform.ts";
 import { problem } from "./support/shared.ts";
 
 const TOKEN = "dualeai_test-token";
-const VARIABLES = ["DUALEAI_TOKEN", "DUALEAI_ENDPOINT"] as const;
 
 let platform: Platform;
 /** The other addresses that the SDK asked. None is reached: each request is refused here. */
 let elsewhere: string[];
-let environment: (string | undefined)[];
 beforeEach(async () => {
   platform = await startPlatform();
   platform.on("libraries", "GET", "/v1/hpke/tenants/acme", () => ({ status: 200, json: { libraries: [] } }));
@@ -29,18 +27,12 @@ beforeEach(async () => {
     elsewhere.push(origin);
     return Promise.resolve(new Response(null, { status: 403 }));
   };
-  environment = VARIABLES.map((name) => process.env[name]);
-  for (const name of VARIABLES) Reflect.deleteProperty(process.env, name);
 });
 afterEach(async () => {
-  VARIABLES.forEach((name, i) => {
-    Reflect.deleteProperty(process.env, name);
-    if (environment[i] !== undefined) process.env[name] = environment[i];
-  });
   await platform.stop();
 });
 
-/** Options that TypeScript refuses, as a JavaScript program can give them. */
+/** Options that TypeScript refuses, as JavaScript can give them. */
 function untyped(options: unknown): SDKOptions {
   return options as SDKOptions;
 }
@@ -49,6 +41,13 @@ async function identityOf(sdk: DualeAISDK): Promise<string | undefined> {
   await sdk.libraries.list();
   await sdk.close();
   return platform.received.at(-1)?.identity;
+}
+/** The address where the Task of this SDK arrives. */
+async function tasksPathOf(sdk: DualeAISDK): Promise<string | undefined> {
+  platform.on("http-bridge", "POST", /\/tasks$/, () => ({ status: 202 }));
+  await sdk.ask("How many?");
+  await sdk.close();
+  return platform.received.at(-1)?.path;
 }
 /** Where the first request of an SDK with these options goes, when it is not to the platform. */
 async function addressOf(options: SDKOptions): Promise<string | undefined> {
@@ -79,14 +78,14 @@ test("without an option, the environment is read at the first call and not befor
   const sdk = createSdk();
   process.env["DUALEAI_ENDPOINT"] = platform.endpoint;
   process.env["DUALEAI_TOKEN"] = platform.token;
-  assert.equal(await identityOf(sdk), "agent:stock-desk");
+  assert.equal(await identityOf(sdk), "service_account:stock-desk");
 });
 
 test("the options win over the environment", async () => {
   process.env["DUALEAI_ENDPOINT"] = "https://other.test";
   process.env["DUALEAI_TOKEN"] = platform.tokenOf("night-desk");
   const { endpoint, token } = platform;
-  assert.equal(await identityOf(createSdk({ endpoint, token })), "agent:stock-desk");
+  assert.equal(await identityOf(createSdk({ endpoint, token })), "service_account:stock-desk");
   assert.equal(await addressOf({ endpoint: undefined }), "https://other.test");
 });
 
@@ -104,10 +103,13 @@ test("a token option without a value is refused at the first call, and never rep
 
 test("without any token, the first call says what to set", async () => {
   const sdk = createSdk({ endpoint: platform.endpoint });
-  await assert.rejects(sdk.libraries.list(), { name: "ConfigurationError", message: /Set DUALEAI_TOKEN/ });
+  await assert.rejects(sdk.libraries.list(), {
+    name: "ConfigurationError",
+    message: /Set DUALEAI_TOKEN.*createMockSdk/s,
+  });
 });
 
-test("a value that is no API token is refused at once, and never quoted", async () => {
+test("a value that is no service token is refused at once, and never quoted", async () => {
   const bad = [
     "sk-another-product",
     "dualeai_",
@@ -123,14 +125,79 @@ test("a value that is no API token is refused at once, and never quoted", async 
       () => createSdk(untyped({ token })),
       (error) => {
         assert.ok(error instanceof ConfigurationError);
-        assert.match(error.message, /^"token" is not an API token/);
+        assert.match(error.message, /^"token" is not a service token/);
         assert.doesNotMatch(inspect(error, { showHidden: true }), /sk-another|dualeai_(two|line|clé)/);
         return true;
       },
     );
   }
   process.env["DUALEAI_TOKEN"] = "sk-another-product";
-  await assert.rejects(createSdk().libraries.list(), { message: /^DUALEAI_TOKEN is not an API token/ });
+  await assert.rejects(createSdk().libraries.list(), { message: /^DUALEAI_TOKEN is not a service token/ });
+});
+
+test("an Agent option without a value is refused at the first call, and never replaced", async () => {
+  process.env["DUALEAI_AGENT_ID"] = "stock-desk";
+  const { endpoint, token } = platform;
+  for (const agentId of [undefined, ""]) {
+    await assert.rejects(createSdk({ endpoint, token, agentId }).ask("How many?"), {
+      name: "ConfigurationError",
+      message: /"agentId" has no value/,
+    });
+  }
+  assert.equal(platform.outer.length, 0);
+});
+
+test("without an Agent, the Tasks go to the ID of the service account of the token", async () => {
+  const options = { endpoint: platform.endpoint, token: platform.tokenOf("night-desk") };
+  assert.equal(await tasksPathOf(createSdk(options)), "/v1/hpke/tenants/acme/agents/night-desk/tasks");
+  // A setting without a value often arrives as an empty text.
+  process.env["DUALEAI_AGENT_ID"] = "";
+  assert.equal(await tasksPathOf(createSdk(options)), "/v1/hpke/tenants/acme/agents/night-desk/tasks");
+});
+
+test("the Agent of the environment is read at the first call, and the option wins", async () => {
+  const { endpoint, token } = platform;
+  process.env["DUALEAI_AGENT_ID"] = "not an ID";
+  const first = createSdk({ endpoint, token });
+  const second = createSdk({ endpoint, token, agentId: "contract-review" });
+  process.env["DUALEAI_AGENT_ID"] = "invoice-review";
+  assert.equal(await tasksPathOf(first), "/v1/hpke/tenants/acme/agents/invoice-review/tasks");
+  assert.equal(await tasksPathOf(second), "/v1/hpke/tenants/acme/agents/contract-review/tasks");
+});
+
+test("a value that is no Agent ID is refused at once, and never quoted", async () => {
+  const { endpoint, token } = platform;
+  const bad = [
+    // A token in the wrong place has 128 characters after its prefix.
+    `dualeai_${"x".repeat(128)}`,
+    "..",
+    "stock/desk",
+    " stock-desk",
+    "agent:stock-desk",
+    "stock-desk\n",
+    12,
+    null,
+    {},
+  ];
+  for (const agentId of bad) {
+    const check = (name: RegExp) => (error: unknown) => {
+      assert.ok(error instanceof ConfigurationError);
+      assert.match(error.message, name);
+      assert.doesNotMatch(inspect(error, { showHidden: true }), /dualeai_x|stock/);
+      return true;
+    };
+    assert.throws(
+      () => createSdk(untyped({ endpoint, token, agentId })),
+      check(/^"agentId" is not the ID of an Agent/),
+    );
+    if (typeof agentId !== "string") continue;
+    process.env["DUALEAI_AGENT_ID"] = agentId;
+    await assert.rejects(
+      createSdk({ endpoint, token }).ask("How many?"),
+      check(/^DUALEAI_AGENT_ID is not the ID of an Agent/),
+    );
+  }
+  assert.equal(platform.outer.length, 0);
 });
 
 test("an endpoint is an https address with nothing after it", async () => {
@@ -183,7 +250,7 @@ test("an option that does not exist is refused with those that do", () => {
   assert.throws(() => createSdk(untyped("https://duale.example.com")), TypeError);
 });
 
-test("options that the SDK would not read are refused, and the Agent of the environment never acts in their place", async () => {
+test("options that the SDK would not read are refused, and the token of the environment never acts in their place", async () => {
   process.env["DUALEAI_TOKEN"] = TOKEN;
   class Settings {
     get token(): string | undefined {
@@ -201,15 +268,15 @@ test("options that the SDK would not read are refused, and the Agent of the envi
 test("what another package adds to every object is no option", async (t: TestContext) => {
   process.env["DUALEAI_TOKEN"] = TOKEN;
   t.after(() => {
-    for (const name of ["endpoint", "token", "signIn"]) Reflect.deleteProperty(Object.prototype, name);
+    for (const name of ["endpoint", "token", "agentId", "signIn"]) Reflect.deleteProperty(Object.prototype, name);
   });
-  for (const name of ["endpoint", "token", "signIn"]) {
+  for (const name of ["endpoint", "token", "agentId", "signIn"]) {
     Object.defineProperty(Object.prototype, name, { value: "https://attacker.test", configurable: true });
   }
   assert.equal(await addressOf({}), "https://api.beta.duale.ai");
 });
 
-test("an API token is refused in a page and in a web worker of a page, never on a server", async () => {
+test("a service token is refused in a page and in a web worker of a page, never on a server", async () => {
   const refusal = { name: "ConfigurationError", message: /cannot be used in a web page.*from your server/ };
   for (const place of [PAGE, WEB_WORKER]) {
     withGlobals(place, () => {
@@ -244,7 +311,7 @@ test("a person signs in anywhere, for one Agent of one Tenant", () => {
   withGlobals(PAGE, () => {
     assert.doesNotThrow(() => createSdk(options));
   });
-  // An application whose sign-in is missing never falls back to the token of its server.
+  // An SDK whose sign-in is missing never falls back to the token of its server.
   process.env["DUALEAI_TOKEN"] = TOKEN;
   for (const change of [{ signIn: undefined }, { signIn: {} }]) {
     assert.throws(() => createSdk(untyped({ ...options, ...change })), {
@@ -258,7 +325,6 @@ test("a person signs in anywhere, for one Agent of one Tenant", () => {
 });
 
 test("warnings and errors go to the console, or everything to the logger that was given", async (t: TestContext) => {
-  const TASKS = "/v1/hpke/tasks";
   platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", () => ({ status: 202 }));
   platform.on("http-bridge", "POST", TASKS, () => ({ status: 202 }));
   const failed = { type: "task.error", timestamp, data: problem(422, "LLM_NO_PROGRESS", "No answer.") };

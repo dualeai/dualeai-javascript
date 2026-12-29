@@ -1,5 +1,6 @@
 import type { Context } from "../context.js";
 import { abortable, call, followTask, settlesWithin } from "../events/client.js";
+import { tasksPath } from "../events/transport.js";
 import { BusinessError, DualeAIConnectionError } from "../exceptions.js";
 import type {
   AgentRegistrationMessage,
@@ -68,7 +69,7 @@ export function toolHost(context: Context): ToolHost {
     const offered = Array.from(tools.values(), ({ published }) => published);
     offered.sort((a, b) => (a.tool.name < b.tool.name ? -1 : 1));
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(offered)));
-    // Not before: Workers gives no random value while a program loads.
+    // Not before: Workers gives no random value while a module loads.
     processId ??= crypto.randomUUID();
     const message: Omit<AgentRegistrationMessage, "agent_id"> = {
       process_id: processId,
@@ -122,7 +123,7 @@ export function toolHost(context: Context): ToolHost {
     const tool = tools.get(use.name);
     if (tool === undefined) {
       log.warn(
-        "A Task called a Tool that this program does not have: another program of the Agent declares it",
+        "A Task called a Tool that this SDK Tool Host does not declare: another one uses the same Agent",
         details,
       );
       return;
@@ -183,7 +184,7 @@ export function toolHost(context: Context): ToolHost {
 
     const send = (one: ToolResult): Promise<void> => {
       const body: BridgeToolResultsRequest = { type: "tool_results", task_id: taskId, tool_results: [one] };
-      return call(context, "http-bridge", ({ tasksPath }) => ({ method: "POST", path: tasksPath, body }), {
+      return call(context, "http-bridge", (target) => ({ method: "POST", path: tasksPath(target), body }), {
         read: null,
         taskId,
         signal: until,
@@ -203,7 +204,7 @@ export function toolHost(context: Context): ToolHost {
   async function close(): Promise<void> {
     closing.abort();
     if (await settlesWithin(Promise.allSettled(running), timing.closeMs)) return;
-    stopping.abort(new DOMException("The program stopped before this function ended.", "AbortError"));
+    stopping.abort(new DOMException("The SDK Tool Host stopped before this function ended.", "AbortError"));
     await settlesWithin(Promise.allSettled(running), LAST_ANSWERS_MS);
   }
 

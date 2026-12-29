@@ -1,4 +1,5 @@
-// The site on AWS Lambda, behind a function URL whose invoke mode is RESPONSE_STREAM. Needs DUALEAI_TOKEN.
+// The site on AWS Lambda, behind a function URL whose invoke mode is RESPONSE_STREAM.
+// Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import type { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createSdk } from "dualeai";

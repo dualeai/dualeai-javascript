@@ -13,7 +13,7 @@ import {
 } from "dualeai";
 import { createMockSdk, type MockTask } from "dualeai/testing";
 import { z } from "zod";
-import { startPlatform } from "./support/platform.ts";
+import { startPlatform, TASKS } from "./support/platform.ts";
 import { problem, quickSdk, timersLeft } from "./support/shared.ts";
 
 const Shipping = z.object({ canShip: z.boolean(), reason: z.string() });
@@ -34,7 +34,7 @@ function declareStock(sdk: DualeAISDK, count: (sku: string, taskId: string) => u
 }
 
 /** What a customer writes: one Task that calls a Tool, then one that fails. The mock and the platform must agree on it. */
-async function program(given: DualeAISDK) {
+async function scenario(given: DualeAISDK) {
   await using sdk = given;
   declareStock(sdk, (sku) => ({ sku, available: 8 }));
   const task = await sdk.ask("Can we ship 12 units of sku-1?", { taskId: "order-1042", result: Shipping });
@@ -48,9 +48,9 @@ async function program(given: DualeAISDK) {
   });
 }
 
-describe("one program", () => {
+describe("one scenario", () => {
   it("runs on the mock", () =>
-    program(
+    scenario(
       createMockSdk(async (task) => {
         if (task.taskId === "order-1043") task.fail("BILLING_LIMIT_EXCEEDED");
         const { available } = await task.callTool<{ available: number }>("lookup_stock", { sku: "sku-1" });
@@ -68,11 +68,11 @@ describe("one program", () => {
         `id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({ type, timestamp: time(0), ...data })}\n\n`;
       const answered = Promise.withResolvers<unknown>();
       platform.on("http-bridge", "POST", /registration$/, () => ({ status: 202 }));
-      platform.on("http-bridge", "POST", "/v1/hpke/tasks", ({ body }) => {
+      platform.on("http-bridge", "POST", TASKS, ({ body }) => {
         if ((body as { type: string }).type === "tool_results") answered.resolve(body);
         return { status: 202 };
       });
-      platform.on("http-bridge", "GET", "/v1/hpke/tasks/order-1042", () => ({
+      platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => ({
         events: (async function* () {
           const call = { tool_call_id: "call-a", name: "lookup_stock", input: { sku: "sku-1" } };
           yield event(1, "tool.use", { ...call, deadline_at: time(5_000) });
@@ -82,11 +82,11 @@ describe("one program", () => {
         })(),
       }));
       const data = { ...problem(429, "BILLING_LIMIT_EXCEEDED", "Reload the wallet."), retryable: false };
-      platform.on("http-bridge", "GET", "/v1/hpke/tasks/order-1043", () => ({
+      platform.on("http-bridge", "GET", `${TASKS}/order-1043`, () => ({
         events: [event(1, "task.error", { data })],
       }));
 
-      await program(quickSdk(platform, {}));
+      await scenario(quickSdk(platform, {}));
       assert.deepEqual(await answered.promise, {
         type: "tool_results",
         task_id: "order-1042",
@@ -367,7 +367,7 @@ describe("the rest of the SDK, in memory", () => {
     assert.equal(await sdk.openTask("order-1042").result(), "1: First.");
   });
 
-  it("waits for a Task that nobody asked for, until the program gives up", async () => {
+  it("waits for a Task that nobody asked for, until the caller gives up", async () => {
     await using sdk = createMockSdk(() => "Done.");
     const task = sdk.openTask("order-1042");
     const left = new AbortController();
@@ -411,7 +411,7 @@ describe("the rest of the SDK, in memory", () => {
     });
   });
 
-  it("stops a Task when the program asks", async () => {
+  it("stops a Task when the caller asks", async () => {
     const stopped = Promise.withResolvers<undefined>();
     const after = Promise.withResolvers<unknown>();
     const sdk = createMockSdk(async (task) => {
@@ -448,8 +448,8 @@ describe("the rest of the SDK, in memory", () => {
 
   it("keeps Libraries and their documents", async () => {
     const { libraries } = createMockSdk(() => "Done.");
-    const { id, path } = await libraries.create({ path: "contracts/2026" });
-    assert.equal(path, "contracts/2026");
+    const { id, path, updatedBy } = await libraries.create({ path: "contracts/2026" });
+    assert.deepEqual([path, updatedBy], ["contracts/2026", "service_account:mock-agent"]);
     assert.equal((await libraries.create({ path: "contracts/2026" })).id, id);
     assert.deepEqual((await libraries.update(id, { tags: { year: 2026 } })).tags, { year: 2026 });
     await libraries.create({ path: "contracts/2027" });
@@ -459,7 +459,7 @@ describe("the rest of the SDK, in memory", () => {
       ["contracts/2027", "contracts/2026"],
     );
 
-    // Duale AI gives 100 documents at a time when the program does not say how many.
+    // Duale AI gives 100 documents at a time when the call does not say how many.
     const names = Array.from({ length: 101 }, (_, i) => `${i}.txt`);
     const files = names.map((filename) => ({ data: new Blob(["a"]), filename, description: `The file ${filename}` }));
     const receipts = await libraries.upload(id, files);

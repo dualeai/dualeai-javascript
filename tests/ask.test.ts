@@ -13,13 +13,13 @@ import {
 import type { AgentResponse, DualeAISDK } from "dualeai";
 import { type } from "arktype";
 import { z } from "zod";
-import { ACCESS_TOKEN, startPlatform } from "./support/platform.ts";
-import type { Platform } from "./support/platform.ts";
+import { ACCESS_TOKEN, startPlatform, TASKS } from "./support/platform.ts";
+import type { Answer, Platform } from "./support/platform.ts";
 import { block, completed, timestamp } from "./support/live-task.ts";
 import { problem, quickSdk, quiet } from "./support/shared.ts";
 
-const TASKS = "/v1/hpke/tasks";
 const REGISTRATION = "/v1/hpke/agent/registration";
+const LIBRARIES = "/v1/hpke/tenants/acme";
 const MINUTE = 60_000;
 
 let platform: Platform;
@@ -102,7 +102,7 @@ test("every option reaches Duale AI, in its own words", async () => {
       response_stream: true,
     },
   ]);
-  assert.equal(platform.received[0]?.identity, "agent:stock-desk");
+  assert.equal(platform.received[0]?.identity, "service_account:stock-desk");
 });
 
 test("a request without options leaves every choice to Duale AI, and each Task has its own ID", async () => {
@@ -166,7 +166,7 @@ test("the files come first, then the Tools, then the Task, which names the files
   declareTool(sdk);
 
   await sdk.ask("How many units?", { files: [{ data, filename: "stock.txt", description: "Counted today" }] });
-  const steps = platform.received.map(({ path }) => (path.startsWith("/v1/hpke/tenants/") ? "files" : path));
+  const steps = platform.received.map(({ service, path }) => (service === "libraries" ? "files" : path));
   assert.ok(steps.lastIndexOf("files") < steps.indexOf(REGISTRATION));
   assert.ok(steps.indexOf(REGISTRATION) < steps.indexOf(TASKS));
   assert.deepEqual(handedOver()[0]?.["attachments"], [
@@ -231,6 +231,104 @@ test("a refusal says why, for which Task, and is not tried again", async () => {
   await assert.rejects(sdk.ask("Say hello."), DualeAIAuthError);
 });
 
+test("two SDKs with one token each work for their own Agent", async () => {
+  platform.on("http-bridge", "POST", REGISTRATION, () => ({ status: 202 }));
+  platform.on("http-bridge", "POST", /\/tasks$/, () => ({ status: 202 }));
+  const work = async (agentId: string): Promise<void> => {
+    await using own = createSdk({ token: platform.token, agentId, endpoint: platform.endpoint, logger: quiet });
+    declareTool(own);
+    await own.ask("Read it.", { taskId: `task-of-${agentId}` });
+    const files = [{ data: new Blob(["12 units"]), filename: "stock.txt" }];
+    // This platform has no Library: only where the files were going counts.
+    await assert.rejects(own.ask("Read it.", { taskId: `files-of-${agentId}`, files }), BusinessError);
+  };
+  await Promise.all([work("invoice-review"), work("contract-review")]);
+
+  const bodies = platform.received.map(({ path, body }) => [path, body as Record<string, string>] as const);
+  const tasks = bodies.filter(([path]) => path.endsWith("/tasks")).map(([path, body]) => [path, body["task_id"]]);
+  assert.deepEqual(tasks.sort(), [
+    ["/v1/hpke/tenants/acme/agents/contract-review/tasks", "task-of-contract-review"],
+    ["/v1/hpke/tenants/acme/agents/invoice-review/tasks", "task-of-invoice-review"],
+  ]);
+  const offers = bodies.filter(([path]) => path === REGISTRATION).map(([, body]) => body["agent_id"]);
+  assert.deepEqual(offers.sort(), ["contract-review", "invoice-review"]);
+  const folders = bodies.filter(([path]) => path === LIBRARIES).map(([, body]) => body["path"]);
+  assert.deepEqual(folders.sort(), [
+    "agent/contract-review/task/files-of-contract-review",
+    "agent/invoice-review/task/files-of-invoice-review",
+  ]);
+  assert.deepEqual([...new Set(platform.received.map(({ identity }) => identity))], ["service_account:stock-desk"]);
+  assert.equal(platform.outer.filter(({ url }) => url.endsWith("/platform-token")).length, 1);
+});
+
+const FORBIDDEN: Answer = {
+  status: 403,
+  json: problem(403, "AUTHORIZATION_FAILED", "The caller lacks permission for this request."),
+};
+const ORDER = { taskId: "order-1042" };
+for (const { what, at, work } of [
+  {
+    what: "the folder of its files",
+    at: { service: "libraries", method: "POST", path: LIBRARIES },
+    work: (sdk: DualeAISDK) =>
+      sdk.ask("Read it.", { ...ORDER, files: [{ data: new Blob(["12 units"]), filename: "stock.txt" }] }),
+  },
+  {
+    what: "its Tools",
+    at: { service: "http-bridge", method: "POST", path: REGISTRATION },
+    work: (sdk: DualeAISDK) => {
+      declareTool(sdk);
+      return sdk.ask("Read it.", ORDER);
+    },
+  },
+  {
+    what: "the Task",
+    at: { service: "http-bridge", method: "POST", path: TASKS },
+    work: (sdk: DualeAISDK) => sdk.ask("Read it.", ORDER),
+  },
+  {
+    what: "its events",
+    at: { service: "http-bridge", method: "GET", path: `${TASKS}/order-1042` },
+    work: (sdk: DualeAISDK) => sdk.openTask("order-1042").result(),
+  },
+  {
+    what: "its stop",
+    at: { service: "http-bridge", method: "POST", path: `${TASKS}/order-1042/stop` },
+    work: (sdk: DualeAISDK) => sdk.openTask("order-1042").stop("Wrong list"),
+  },
+] as const) {
+  test(`when the Agent is refused, the error names the setting: ${what}`, async () => {
+    platform.on(at.service, at.method, at.path, () => FORBIDDEN);
+    await assert.rejects(work(sdk), (error) => {
+      assert.ok(error instanceof DualeAIAuthError, String(error));
+      const { message, code, retryable, taskId } = error;
+      for (const words of ["The caller lacks permission", "DUALEAI_AGENT_ID", "createSdk({ agentId })"])
+        assert.ok(message.includes(words), message);
+      assert.deepEqual([code, retryable, taskId], ["AUTHORIZATION_FAILED", false, "order-1042"]);
+      return true;
+    });
+  });
+}
+
+test("a refusal that the Agent does not cause names no setting", async () => {
+  platform.on("libraries", "GET", LIBRARIES, () => FORBIDDEN);
+  const saysNothingOfTheAgent = (type: typeof DualeAIError, code: string) => (error: unknown) => {
+    assert.ok(error instanceof type, String(error));
+    assert.equal(error.code, code);
+    assert.doesNotMatch(error.message, /agent/i);
+    return true;
+  };
+  await assert.rejects(sdk.libraries.list(), saysNothingOfTheAgent(DualeAIAuthError, "AUTHORIZATION_FAILED"));
+
+  const ended = problem(401, "AUTHENTICATION_FAILED", "The presented platform token is invalid or expired");
+  platform.on("http-bridge", "POST", TASKS, () => ({ status: 401, json: ended }));
+  await assert.rejects(sdk.ask("Read it."), saysNothingOfTheAgent(DualeAIAuthError, "AUTHENTICATION_FAILED"));
+
+  const invalid = problem(422, "VALIDATION_ERROR", "The request is not valid.");
+  platform.on("http-bridge", "POST", TASKS, () => ({ status: 422, json: invalid }));
+  await assert.rejects(sdk.ask("Read it."), saysNothingOfTheAgent(BusinessError, "VALIDATION_ERROR"));
+});
+
 test("when the Tools cannot be offered, each call throws for its own Task, and works when it is sent again", async () => {
   const quick = quickSdk(platform, { attempts: 1 });
   declareTool(quick);
@@ -240,8 +338,8 @@ test("when the Tools cannot be offered, each call throws for its own Task, and w
     assert.ok(error.taskId !== null, error.message);
     return error.taskId;
   };
-  const body = JSON.stringify(problem(403, "AUTHORIZATION_FAILED", "Not accepted"));
-  platform.intercept(({ url }) => (url.endsWith("/platform-token") ? { status: 403, body } : undefined));
+  const body = JSON.stringify(problem(401, "AUTHENTICATION_FAILED", "Service token is not valid"));
+  platform.intercept(({ url }) => (url.endsWith("/platform-token") ? { status: 401, body } : undefined));
   assert.equal(await refused(DualeAIAuthError, quick.ask("One.", { taskId: "order-1042" })), "order-1042");
   platform.intercept(() => undefined);
 
@@ -270,7 +368,7 @@ test("when the Tools cannot be offered, each call throws for its own Task, and w
   await quick.close();
 });
 
-/** What a program without types can write. */
+/** What JavaScript lets a customer write. */
 type Untyped = Record<"ask" | "next", (objective: unknown, options?: unknown) => Promise<unknown>>;
 
 test("what cannot be right is refused before any request, with what to write", async () => {
@@ -418,7 +516,7 @@ test("the next Task offers the Tools again before Duale AI forgets them, 240 sec
   assert.equal(platform.received.filter(({ path }) => path === REGISTRATION).length, 2);
 });
 
-test("a Task that openTask() opens calls no Tool: the program that handed it over does", async () => {
+test("a Task that openTask() opens calls no Tool: the SDK that handed it over does", async () => {
   let calls = 0;
   declareTool(sdk, () => (calls += 1));
   const use = { type: "tool.use", timestamp, tool_call_id: "call-a", name: "read_stock", input: { sku: "sku-1" } };
@@ -505,7 +603,7 @@ test("a person delegates a Task to the Agent that the page names, and offers no 
   platform.on("http-bridge", "POST", /\/tasks$/, () => ({ status: 202 }));
   const { taskId } = await page.ask("How many units?");
   const [request] = platform.received;
-  assert.equal(request?.path, "/v1/hpke/tenants/acme/agents/stock-desk/tasks");
+  assert.equal(request?.path, TASKS);
   assert.match(request.identity, /^user:/);
   assert.equal((request.body as { task_id: string }).task_id, taskId);
 

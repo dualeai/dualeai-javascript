@@ -1,12 +1,12 @@
-// An SDK whose Agent is a function of your test. Only what leaves the program is replaced: the options, the Tools and
-// their checks, the live text, the check of the result and the errors are the real ones.
+// An SDK whose Agent is a function of your test. Only the network is replaced: the options, the Tools and their checks,
+// the live text, the check of the result and the errors are the real ones.
 import { z, type ZodType } from "zod";
 import { consoleLogger } from "./config.js";
 import { TIMING } from "./context.js";
 import type { Timing } from "./context.js";
 import { abortable, isTaskEnd } from "./events/client.js";
 import { lost } from "./events/transport.js";
-import type { Caller, OutgoingRequest, Service, Transport } from "./events/transport.js";
+import type { OutgoingRequest, Service, Target, Transport } from "./events/transport.js";
 import type { ErrorCode } from "./exceptions.js";
 import type {
   AgentRegistrationMessage,
@@ -59,7 +59,7 @@ export interface MockTask {
   disconnect(): never;
 }
 
-const CALLER: Caller = { tenantId: "mock-tenant", agentId: "mock-agent", tasksPath: "/v1/hpke/tasks" };
+const TARGET: Target = { tenantId: "mock-tenant", agentId: "mock-agent" };
 /** Nothing is far. */
 const SHORT: Timing = {
   ...TIMING,
@@ -108,7 +108,7 @@ class Refusal extends Error {
 }
 const notFound = (what: string): Refusal => new Refusal(404, "NOT_FOUND", `${what} not found`);
 
-/** Checks what the program gave and the SDK did not check, as Duale AI does. */
+/** Checks what the SDK sent without a check, as Duale AI does. */
 function heard<T>(schema: ZodType<T>, body: unknown): T {
   const { error } = schema.safeParse(body);
   if (error === undefined) return body as T;
@@ -176,8 +176,8 @@ class MockTransport implements Transport {
     this.#lose = lose;
   }
 
-  send(service: Service, request: (caller: Caller) => OutgoingRequest, signal: AbortSignal): Promise<Response> {
-    const { method, path, body } = request(CALLER);
+  send(service: Service, request: (target: Target) => OutgoingRequest, signal: AbortSignal): Promise<Response> {
+    const { method, path, body } = request(TARGET);
     const { pathname, searchParams } = new URL(path, "https://mock.invalid");
     const steps = pathname.split("/").slice(3);
     const read = throughJson(body);
@@ -199,11 +199,13 @@ class MockTransport implements Transport {
 
   readonly now = Date.now;
 
-  #bridge(signal: AbortSignal, [family, name, action]: string[], body: unknown): Response {
-    if (family === "agent") {
+  #bridge(signal: AbortSignal, steps: string[], body: unknown): Response {
+    if (steps[0] === "agent") {
       this.#tools = (body as AgentRegistrationMessage).tools.map(({ tool }) => tool.name);
       return new Response(null, { status: 202 });
     }
+    // The path of the Tasks is `tenants/<ID>/agents/<ID>/tasks`.
+    const [name, action] = steps.slice(5);
     if (name === undefined) {
       this.#submit(body as BridgeTaskCreateRequest | BridgeTaskContinueRequest | BridgeToolResultsRequest);
       return new Response(null, { status: 202 });
@@ -223,7 +225,7 @@ class MockTransport implements Transport {
   /** Undefined for a Task that nobody asked for: as Duale AI, the mock waits for it. */
   #task(taskId: string): HeldTask | undefined {
     const task = this.#tasks.get(taskId);
-    // The test is wrong, not the program: its error comes out of the SDK as it is.
+    // The test is wrong, not the code that it tests: its error comes out of the SDK as it is.
     if (task?.fault !== undefined) throw task.fault.error;
     return task;
   }
@@ -382,7 +384,7 @@ class MockTransport implements Transport {
       id: `${uuid.slice(0, 14)}7${uuid.slice(15)}`,
       path,
       tags: {},
-      updated_by: `agent:${CALLER.agentId}`,
+      updated_by: `service_account:${TARGET.agentId}`,
       updated_at: at,
       created_at: at,
       deleted_at: null,
@@ -426,7 +428,7 @@ class MockTransport implements Transport {
         failure: null,
         tags: sent.tags ?? {},
       });
-      const location = `/v1/hpke/tenants/${CALLER.tenantId}/${library.id}/documents/${id}`;
+      const location = `/v1/hpke/tenants/${TARGET.tenantId}/${library.id}/documents/${id}`;
       return Response.json({ document_id: id, library_id: library.id, status: "queued", location }, { status: 202 });
     }
     const all = [...documents.values()];

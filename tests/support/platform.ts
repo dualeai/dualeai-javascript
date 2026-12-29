@@ -17,7 +17,7 @@ export interface Received {
   readonly headers: Readonly<Record<string, string>>;
   /** Read from JSON. Undefined when the request has no body. */
   readonly body: unknown;
-  /** Whom its credential speaks for, such as `agent:stock-desk`. */
+  /** Whom its credential speaks for, such as `service_account:stock-desk`. */
   readonly identity: string;
 }
 export type Answer =
@@ -45,10 +45,10 @@ export interface Platform {
   readonly endpoint: "https://platform.test";
   /** Where it listens: it reads `<address>/<host>/<path>` as `https://<host>/<path>`. A browser asks there. */
   readonly address: string;
-  /** The API token of the Agent `stock-desk`. No other platform accepts it. */
+  /** A token of the service account supplied with the Agent `stock-desk`. No other platform accepts it. */
   readonly token: string;
-  /** The API token of any other Agent of the same Tenant. */
-  tokenOf(agentId: string): string;
+  /** A token of any other service account of the same Tenant. */
+  tokenOf(serviceAccountId: string): string;
   /** Each opened request, in order. */
   readonly received: Received[];
   /** Each HTTP request, in order. `https://storage.test` is the file storage: it takes every `PUT`. */
@@ -62,7 +62,7 @@ export interface Platform {
   ): void;
   /** Answers in the place of the platform, as a proxy on the way would, each time that `answer` gives something. */
   intercept(answer: Interceptor): void;
-  /** Forgets every credential issued so far. The API token still gives a new one. */
+  /** Forgets every credential issued so far. The service token still gives a new one. */
   revoke(): void;
   /** Every service changes its key, and forgets the earlier one at once. */
   rotateKey(): void;
@@ -72,6 +72,8 @@ export interface Platform {
 }
 
 const TENANT = "acme";
+/** The Tasks of the Agent `stock-desk`. */
+export const TASKS = "/v1/hpke/tenants/acme/agents/stock-desk/tasks";
 const NONCE = "nonce-1";
 /** What a test gives as `accessToken` for a person. The proof that goes with it is `<method> <url> <nonce>`. */
 export const ACCESS_TOKEN = "person-access-token";
@@ -105,6 +107,9 @@ export function refused(status: number, code: string, detail: string): OuterAnsw
 }
 
 export async function startPlatform(): Promise<Platform> {
+  // The settings of the developer who runs the tests, or of the test before, decide nothing.
+  for (const name of ["DUALEAI_TOKEN", "DUALEAI_AGENT_ID", "DUALEAI_ENDPOINT"])
+    Reflect.deleteProperty(process.env, name);
   const received: Received[] = [];
   const outer: OuterRequest[] = [];
   const routes: {
@@ -114,7 +119,7 @@ export async function startPlatform(): Promise<Platform> {
     answer: (request: Received) => Answer | Promise<Answer>;
   }[] = [];
   const issuer = generateKeyPairSync("x25519");
-  // The SDK keeps the credential of a token for the whole program: a new platform needs a new token.
+  // The SDK keeps the credential of a token for the whole process: a new platform needs a new token.
   const tokenPrefix = `dualeai_${randomBytes(8).toString("hex")}_`;
   const credentials = new Map<string, { psk: string; identity: string }>();
   const failures: unknown[] = [];
@@ -140,9 +145,10 @@ export async function startPlatform(): Promise<Platform> {
     if (!success) return refused(422, "VALIDATION_ERROR", "Request validation failed");
     const authorization = request.headers["authorization"] ?? "";
     let identity: string;
+    let level = "aal2";
     let lifetimeMs = 8 * 3_600_000;
     if (authorization.startsWith(`Bearer ${tokenPrefix}`)) {
-      identity = `agent:${authorization.slice(`Bearer ${tokenPrefix}`.length)}`;
+      identity = `service_account:${authorization.slice(`Bearer ${tokenPrefix}`.length)}`;
     } else if (authorization === `DPoP ${ACCESS_TOKEN}`) {
       if (request.headers["dpop"] !== `${request.method} ${request.url} ${NONCE}`) {
         return {
@@ -152,9 +158,10 @@ export async function startPlatform(): Promise<Platform> {
       }
       if (body.tenant_id !== TENANT) return refused(400, "BAD_REQUEST", "Name a tenant");
       identity = "user:00000000-0000-4000-8000-000000000001";
+      level = "aal1";
       lifetimeMs = 600_000;
     } else {
-      return refused(403, "AUTHORIZATION_FAILED", "API token is not valid");
+      return refused(401, "AUTHENTICATION_FAILED", "Service token is not valid");
     }
     const client = createPublicKey({
       key: { kty: "OKP", crv: "X25519", x: Buffer.from(body.client_public_key, "hex").toString("base64url") },
@@ -174,7 +181,7 @@ export async function startPlatform(): Promise<Platform> {
         issuer_public_key: Buffer.from(issuerKey, "base64url").toString("hex"),
         identity,
         tenant_id: TENANT,
-        assurance_level: identity.startsWith("agent:") ? "aal2" : "aal1",
+        assurance_level: level,
         valid_until: new Date(Date.now() - skewMs + lifetimeMs).toISOString(),
         added_by_a_later_version: true,
       }),
@@ -190,7 +197,7 @@ export async function startPlatform(): Promise<Platform> {
   }
 
   async function protectedRequest(service: Service, envelope: Uint8Array, response: ServerResponse): Promise<void> {
-    // The SDK started the encryption with its own copy. This shares it, or starts it for another program.
+    // The SDK started the encryption with its own copy. This shares it, or starts it when the SDK runs in another process.
     await initialize(await readFile(new URL("../../dist/hpke.wasm", import.meta.url)));
     const refuse = (status: number, text: string): void => {
       response.writeHead(status, { "content-type": "text/plain" }).end(text);
@@ -336,7 +343,7 @@ export async function startPlatform(): Promise<Platform> {
     endpoint: "https://platform.test",
     address: `http://127.0.0.1:${port}`,
     token: `${tokenPrefix}stock-desk`,
-    tokenOf: (agentId) => tokenPrefix + agentId,
+    tokenOf: (serviceAccountId) => tokenPrefix + serviceAccountId,
     received,
     outer,
     on(service, method, path, answer) {

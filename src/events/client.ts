@@ -14,8 +14,8 @@ import { bridgeBridgeSSEEventSchema } from "../models/bridge.zod.js";
 import type { ProblemDetails as ProblemDetailsWire } from "../models/problem-details.types.js";
 import { problemDetailsSchema } from "../models/problem-details.zod.js";
 import { readWire, unreadable } from "../wire.js";
-import { lost, SEND_LESS } from "./transport.js";
-import type { Caller, OutgoingRequest, Service } from "./transport.js";
+import { lost, SEND_LESS, tasksPath } from "./transport.js";
+import type { OutgoingRequest, Service, Target } from "./transport.js";
 
 type TaskEvent = BridgeSSEEvent["data"];
 
@@ -48,14 +48,18 @@ export interface CallSettings<T> extends Waiter {
 export function call<T>(
   context: Context,
   service: Service,
-  request: (caller: Caller) => OutgoingRequest,
+  request: (target: Target) => OutgoingRequest,
   settings: CallSettings<T>,
 ): Promise<T> {
   return attempt(context, settings, async (once) => {
     once.within(context.timing.callMs);
     const response = await context.transport.send(service, request, once.signal);
     const text = await response.text().catch(connectionLost);
-    if (!response.ok) throw answerError(response.status, problemOf(text));
+    if (!response.ok) {
+      // The files of a Task go to the folder of its Agent.
+      const namesAgent = service === "http-bridge" || settings.taskId !== null;
+      throw (namesAgent ? agentError : answerError)(response.status, problemOf(text));
+    }
     // The caller that gives no `read` asks for no value.
     return settings.read === null ? (undefined as T) : settings.read(parseJson(text, "it"));
   });
@@ -142,10 +146,10 @@ export function followTask(
     once.within(silenceMs);
     const response = await context.transport.send(
       "http-bridge",
-      ({ tasksPath }) => ({ method: "GET", path: `${tasksPath}/${waiter.taskId}`, lastEventId }),
+      (target) => ({ method: "GET", path: `${tasksPath(target)}/${waiter.taskId}`, lastEventId }),
       once.signal,
     );
-    if (!response.ok) throw answerError(response.status, problemOf(await response.text().catch(connectionLost)));
+    if (!response.ok) throw agentError(response.status, problemOf(await response.text().catch(connectionLost)));
     if (response.body === null) return connectionLost(undefined);
     // Not `for await`: Safari cannot read a stream that way.
     const blocks = response.body.getReader();
@@ -219,6 +223,15 @@ function answerMeaning(status: number): [typeof DualeAIError, string] {
   return [DualeAIConnectionError, "Duale AI could not answer."];
 }
 
+/** The error of a request that names the Agent. A wrong Agent is refused in the words of a missing permission. */
+function agentError(status: number, problem: ProblemDetailsWire | null): DualeAIError {
+  const error = answerError(status, problem);
+  if (status !== 403) return error;
+  const check =
+    "Check the Agent: DUALEAI_AGENT_ID or createSdk({ agentId }) names it, by the ID on its page in the Platform. Without this setting, the SDK uses the ID of the token's service account.";
+  return new DualeAIAuthError(`${error.message} ${check}`, error);
+}
+
 /** What Duale AI says of a failure: each refused field with its reason, and when to come back. */
 function explanation({ detail, errors, retry_after_seconds: seconds }: ProblemDetailsWire): string {
   const sentences = [detail];
@@ -243,7 +256,7 @@ function publicDetails(problem: ProblemDetailsWire): ProblemDetails {
 
 /**
  * The error that one caller gets. A copy, because one failure can end several calls, and each needs its own Task and its
- * own stack. Throws again what is no failure of the exchange, such as a fault of the program.
+ * own stack. Throws again what is no failure of the exchange, such as a bug.
  */
 export function publicError(error: unknown, taskId: string | null): DualeAIError {
   if (!(error instanceof DualeAIError)) throw error;
@@ -308,7 +321,7 @@ export async function settlesWithin(work: Promise<unknown>, ms: number): Promise
   }
 }
 
-/** Keeps the program running, since somebody waits for it. */
+/** Keeps the process running, since somebody waits for it. */
 export async function wait(ms: number, signal: AbortSignal): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const passed = new Promise<void>((resolve) => {

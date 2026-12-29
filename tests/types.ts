@@ -186,5 +186,7 @@ export function refused(form: FormData): unknown[] {
     sdk.openTask(taskId, { signal }),
     // @ts-expect-error -- a handle is not a promise: its result is
     sdk.openTask(taskId) satisfies PromiseLike<unknown>,
+    // @ts-expect-error -- the option is `agentId`
+    createSdk({ agent: "invoice-review" }),
   ];
 }

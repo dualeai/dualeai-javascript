@@ -9,7 +9,7 @@ import { inspect } from "node:util";
 import { DualeAIAuthError, fromPath, LibraryUploadError } from "dualeai";
 import type { DualeAISDK, FileInput } from "dualeai";
 import type { Attachment } from "../dist/models/attachment.types.js";
-import { nowhere, startPlatform } from "./support/platform.ts";
+import { nowhere, startPlatform, TASKS } from "./support/platform.ts";
 import type { Answer, Platform, Received } from "./support/platform.ts";
 import { problem, quickSdk } from "./support/shared.ts";
 
@@ -69,7 +69,7 @@ class Libraries {
       const { path } = body as { path: string };
       this.paths.push(path);
       const time = "2026-12-27T20:00:00.123456Z";
-      const by = { updated_by: "agent:stock-desk", updated_at: time, created_at: time, deleted_at: null };
+      const by = { updated_by: "service_account:stock-desk", updated_at: time, created_at: time, deleted_at: null };
       return { status: 201, json: { id: LIBRARY, path, tags: {}, ...by } };
     });
     platform.on("libraries", "POST", `${root}/document-uploads`, (request) => this.#open(request));
@@ -185,7 +185,7 @@ interface World {
 async function inWorld(run: (world: World) => Promise<void>): Promise<void> {
   const platform = await startPlatform();
   const folder = mkdtempSync(join(tmpdir(), "dualeai-secret-folder-"));
-  platform.on("http-bridge", "POST", "/v1/hpke/tasks", () => ({ status: 202 }));
+  platform.on("http-bridge", "POST", TASKS, () => ({ status: 202 }));
   const sdk = quickSdk(platform, WAITS);
   try {
     await run({
@@ -242,7 +242,7 @@ test("a file of the disk arrives whole, with its name and without its folder", (
       { key: document.document_id, filename: "2025.pdf", description: "Contract in force" },
     ]);
     const said = JSON.stringify([platform.received, platform.outer.map(({ url, headers }) => ({ url, headers }))]);
-    assert.ok(!said.includes(folder), "the folder left the program");
+    assert.ok(!said.includes(folder), "the folder was sent");
   }));
 
 test("a wrong path sends nothing, and the error names the file alone", () =>
@@ -341,7 +341,7 @@ test("an empty list of files creates no Library", () =>
     assert.deepEqual(await attach([]), []);
     assert.deepEqual(
       platform.received.map(({ path }) => path),
-      ["/v1/hpke/tasks"],
+      [TASKS],
     );
   }));
 
@@ -424,7 +424,7 @@ test("an error never shows the address of the storage", () =>
     assert.ok(!shown.includes(SECRET) && !shown.includes("127.0.0.1"), shown);
   }));
 
-test("an ETag that the program cannot read is an error that says so", () =>
+test("an ETag that cannot be read is an error that says so", () =>
   inWorld(async ({ sdk, platform, sent }) => {
     platform.intercept(({ method }) => (method === "PUT" ? { status: 200 } : undefined));
     const error = await uploadErrorOf(sdk.libraries.upload(LIBRARY, [{ data: new Blob(["a"]), filename: "a.txt" }]));

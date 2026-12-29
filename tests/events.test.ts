@@ -8,7 +8,7 @@ import { httpTransport } from "../dist/events/http-transport.js";
 import type { OutgoingRequest, Transport } from "../dist/events/transport.js";
 import { BusinessError, DualeAIAuthError, DualeAIConnectionError, DualeAIError } from "../dist/exceptions.js";
 import { type TaskEvent } from "./support/live-task.ts";
-import { startPlatform, type Answer } from "./support/platform.ts";
+import { startPlatform, TASKS, type Answer } from "./support/platform.ts";
 import { problem as problemDetails, timersLeft } from "./support/shared.ts";
 
 const taskId = "order-1042-attempt-1";
@@ -32,7 +32,7 @@ function sdk(answers: ((signal: AbortSignal) => Response | Promise<Response>)[],
   const closing = new AbortController();
   const transport: Transport = {
     async send(_service, request, signal) {
-      requests.push(request({ tenantId: "t", agentId: "a", tasksPath: "/v1/hpke/tasks" }));
+      requests.push(request({ tenantId: "acme", agentId: "stock-desk" }));
       return (answers[requests.length - 1] ?? tooManyCalls)(signal);
     },
     put: tooManyCalls,
@@ -139,7 +139,7 @@ async function onClock(work: (waits: readonly number[], pass: (ms: number) => vo
 }
 
 describe("call", () => {
-  const post = () => ({ method: "POST", path: "/v1/hpke/tasks", body: { a: 1 } }) as const;
+  const post = () => ({ method: "POST", path: TASKS, body: { a: 1 } }) as const;
   const settings = (more: Partial<CallSettings<unknown>> = {}): CallSettings<unknown> => ({
     read: (value) => value,
     taskId,
@@ -283,7 +283,7 @@ describe("call", () => {
     assert.equal(requests.length, 1);
   });
 
-  it("lets a fault of the program through as it is", async () => {
+  it("lets a bug through as it is", async () => {
     const fault = new RangeError("a fault");
     const read = () => {
       throw fault;
@@ -306,7 +306,7 @@ describe("call", () => {
   });
 
   it("ends with the reason of the signal, before the request, during it, and between two tries", async () => {
-    // The very same one, even when a program cancels its other Tasks with the error of the first that failed.
+    // The very same one, even when the caller cancels its other Tasks with the error of the first that failed.
     const reason = new DualeAIError("Another Task failed.", {});
     const none = sdk([]);
     const refused = call(none.context, "http-bridge", post, settings({ signal: AbortSignal.abort(reason) }));
@@ -429,7 +429,7 @@ describe("the events of a Task", () => {
     const { context, requests } = sdk([stream.answer]);
     assert.deepEqual(await read(context), [delta(0), delta(1), last]);
     assert.equal(stream.isOpen(), false);
-    assert.deepEqual(requests, [{ method: "GET", path: `/v1/hpke/tasks/${taskId}`, lastEventId: undefined }]);
+    assert.deepEqual(requests, [{ method: "GET", path: `${TASKS}/${taskId}`, lastEventId: undefined }]);
   });
 
   it("go on after the last one when the connection is cut, whatever the way", async (t: TestContext) => {
@@ -448,7 +448,7 @@ describe("the events of a Task", () => {
       { cut: true },
       { events: [block("9:1", last)] },
     ];
-    platform.on("http-bridge", "GET", `/v1/hpke/tasks/${taskId}`, () => answers.shift() ?? tooManyCalls());
+    platform.on("http-bridge", "GET", `${TASKS}/${taskId}`, () => answers.shift() ?? tooManyCalls());
     const events: TaskEvent[] = [];
     const end = await followTask({ ...sdk([]).context, transport }, { taskId, signal: undefined }, (event) => {
       events.push(event);

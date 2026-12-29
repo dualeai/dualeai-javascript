@@ -1,5 +1,5 @@
 /// <reference lib="esnext.disposable" preserve="true" />
-// The public types, except the error classes, which are values too. The line above gives `AsyncDisposable` to a program
+// The public types, except the error classes, which are values too. The line above gives `AsyncDisposable` to a project
 // whose own `lib` lacks it.
 import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec";
 import type { Capability } from "./models/capability.types.js";
@@ -31,20 +31,30 @@ export interface Logger {
 
 export interface SDKOptions {
   /**
-   * The API token of your Agent. Without this option, the SDK reads `DUALEAI_TOKEN` at the first call. When the option
-   * is there and its value is `undefined`, the first call is refused: a customer whose token is missing never acts with
-   * yours.
+   * The service token that signs the SDK in. Without this option, the SDK reads `DUALEAI_TOKEN` at the first call. When
+   * the option is there and its value is `undefined` or empty, the first call is refused: a customer whose token is
+   * missing never acts with yours.
    */
   token?: string | undefined;
-  /** The address of the Platform. Default: `DUALEAI_ENDPOINT`, then Duale AI's own address. */
+  /**
+   * The ID of the Agent that does the Tasks, such as `"invoice-review"`. For a second Agent, make a second SDK.
+   * Leave it out when you only use Libraries. Default: `DUALEAI_AGENT_ID`, then the ID of the token's service account:
+   * only the account supplied with an Agent has the ID of this Agent. `undefined` or an empty text is refused as for
+   * `token`.
+   */
+  agentId?: string | undefined;
+  /**
+   * The https address, without a path, that your administrator gives you. Default: `DUALEAI_ENDPOINT`, then Duale AI's
+   * own address.
+   */
   endpoint?: string | undefined;
   /** Default: warnings and errors go to `console`. */
   logger?: Logger | undefined;
 }
 
 /**
- * A person who is signed in to Duale AI, in place of an API token. Make one SDK for each person, and close it when they
- * sign out: until then, it can still act as them.
+ * A person who is signed in to Duale AI, in place of a service token. Make one SDK for each person, and close it when
+ * they sign out: until then, it can still act as them.
  *
  * @experimental For Duale AI's own applications. It can change in any version.
  */
@@ -191,9 +201,9 @@ export interface ServerResponseLike {
 export interface AgentResponse<T = string> {
   readonly taskId: string;
   /**
-   * Waits for the end of the Task and gives its result. With a wrong ID, or after 30 days, it waits without an error:
-   * `signal` ends the wait, never the Task. Throws a `TaskFailedError`, a `TaskStoppedError`, or a
-   * `ResultValidationError` when the result does not match the schema.
+   * Waits for the end of the Task and gives its result. With a wrong ID, such as the ID of another Agent's Task, or
+   * after 30 days, it waits without an error: `signal` ends the wait, never the Task. Throws a `TaskFailedError`, a
+   * `TaskStoppedError`, or a `ResultValidationError` when the result does not match the schema.
    */
   result(options?: CallOptions): Promise<T>;
   /**
@@ -268,6 +278,7 @@ export interface Library {
   readonly id: string;
   readonly path: string;
   readonly tags: Tags;
+  /** `"user:"`, `"agent:"` or `"service_account:"`, then the ID. */
   readonly updatedBy: string;
   readonly updatedAt: Date;
   readonly createdAt: Date;
@@ -308,19 +319,21 @@ export interface LibraryDocumentReceipt {
 }
 export interface LibrariesClient {
   /**
-   * Creates the Library, or gives back the one that has this path. By default, an Agent creates Libraries under
-   * `agent/<its ID>/`.
+   * Creates the Library, or gives back the one that has this path. `path` is the whole path, such as
+   * `agent/purchasing/contracts` for the Agent `purchasing`. The service account supplied with this Agent can use only
+   * paths under `agent/purchasing/`: any other throws a `DualeAIAuthError`.
    */
   create(library: { path: string }, options?: CallOptions): Promise<Library>;
+  /** Gives every Library that the service account can access. */
   list(options?: CallOptions): Promise<readonly Library[]>;
   get(libraryId: string, options?: CallOptions): Promise<Library>;
-  /** `tags` replaces all the tags. What you leave out stays. A new `path` changes who can reach the Library. */
+  /** `tags` replaces all the tags. What you leave out stays. A new `path` changes who can access the Library. */
   update(
     libraryId: string,
     change: { path?: string | undefined; tags?: Tags | undefined },
     options?: CallOptions,
   ): Promise<Library>;
-  /** Only a person can delete a whole Library: with an API token, it throws a `DualeAIAuthError`. */
+  /** Only a person can delete a whole Library: with a service token, it throws a `DualeAIAuthError`. */
   delete(libraryId: string, options?: CallOptions): Promise<void>;
   /**
    * Sends the files and gives a receipt for each, in the same order. A file sent again becomes a second document.
@@ -343,12 +356,15 @@ export interface LibrariesClient {
   getDocument(libraryId: string, documentId: string, options?: CallOptions): Promise<LibraryDocument>;
   /** Waits until the document is `ready` or `failed`: read `status`. Only `signal` limits the wait. */
   waitForDocument(libraryId: string, documentId: string, options?: CallOptions): Promise<LibraryDocument>;
-  /** An Agent needs a permission that the default policy does not give. The Dashboard can restore the document for 30 days. */
+  /**
+   * Deletes one document, which the Dashboard can restore for 30 days. Needs the permission `library:delete`, which the
+   * service account supplied with an Agent does not have.
+   */
   deleteDocument(libraryId: string, documentId: string, options?: CallOptions): Promise<void>;
 }
 
 export interface DualeAISDK extends AsyncDisposable {
-  /** Delegates a Task. Resolves when Duale AI has accepted it: from then on, your program can end without losing it. */
+  /** Delegates a Task. Resolves when Duale AI has accepted it: from then on, your process can end without losing it. */
   ask(objective: string, options?: TaskOptions & TextResult): Promise<AgentResponse>;
   ask<S extends Schema>(
     objective: string,
@@ -356,20 +372,21 @@ export interface DualeAISDK extends AsyncDisposable {
   ): Promise<AgentResponse<InferResult<S>>>;
   ask(objective: string, options: TaskOptions & JsonSchemaResult): Promise<AgentResponse<JsonValue>>;
   /**
-   * Opens a Task by its ID, and sends nothing: a wrong ID gives no error. Give the schema of the request to get the same
-   * type back. A Task opened this way never calls your Tools: for that, send the same request again, with the same
-   * `taskId`.
+   * Opens a Task by its ID, and sends nothing: a wrong ID, such as the ID of another Agent's Task, gives no error. Give
+   * the schema of the request to get the same type back. A Task opened this way never calls your Tools: for that, send
+   * the same request again, with the same `taskId`.
    */
   openTask(taskId: string, options?: { result?: ResultWord | undefined }): AgentResponse;
   openTask<S extends Schema>(taskId: string, options: { result: S }): AgentResponse<InferResult<S>>;
   openTask(taskId: string, options: { result: JsonSchema }): AgentResponse<JsonValue>;
   /**
-   * Declares a function that the Tasks delegated by this program can call: do it before `ask()`, and keep the program
-   * running. The Tools of this program replace those that another one gave the same Agent: use one Agent for each
-   * program with Tools, in each environment. When the function throws, the model reads the name and the message of the
-   * error.
+   * Declares a function for the Tasks of this SDK to call: do it before `ask()`, and keep the process running. Your
+   * process is then an SDK Tool Host. The last one to offer Tools to an Agent replaces those of the others: use one
+   * Agent for each set of Tools, in each environment. When the function throws, the model reads the name and the
+   * message of the error.
    */
   tool<S extends Schema, F extends ToolFunction<S>>(options: ToolOptions<S>, run: F): F;
+  /** The Libraries that the service account can access. */
   readonly libraries: LibrariesClient;
   /**
    * Takes no new Task, gives the running Tool calls 30 seconds to finish, then ends every call that still waits, and

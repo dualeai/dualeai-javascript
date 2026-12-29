@@ -1,5 +1,5 @@
 // The Tools of a shop: one reads the stock, one reserves units once, one hides a secret from the model.
-// Needs DUALEAI_TOKEN.
+// Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createSdk } from "dualeai";
 import { z } from "zod";
 

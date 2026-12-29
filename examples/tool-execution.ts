@@ -1,4 +1,4 @@
-// Declares one Tool, and delegates a Task that calls it. Needs DUALEAI_TOKEN.
+// Declares one Tool, and delegates a Task that calls it. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createSdk } from "dualeai";
 import { z } from "zod";
 

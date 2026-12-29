@@ -1,4 +1,5 @@
-// Sends a file with a Task: node examples/document-upload.ts path/to/file.pdf. Needs DUALEAI_TOKEN.
+// Sends a file with a Task: node examples/document-upload.ts path/to/file.pdf.
+// Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { basename } from "node:path";
 import { createSdk, fromPath, LibraryUploadError } from "dualeai";
 

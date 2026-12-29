@@ -10,7 +10,7 @@ import type { AgentRegistrationMessage } from "../dist/models/bridge.types.js";
 import { bridgeAgentRegistrationMessageSchema } from "../dist/models/bridge.zod.js";
 import { toolHost, type ToolHost } from "../dist/tools/host.js";
 import { completed, LiveTask } from "./support/live-task.ts";
-import { startPlatform, type Answer, type Platform } from "./support/platform.ts";
+import { startPlatform, TASKS, type Answer, type Platform } from "./support/platform.ts";
 import { problem, until } from "./support/shared.ts";
 
 const REGISTRATION = "/v1/hpke/agent/registration";
@@ -161,7 +161,7 @@ test("an offer that is too old is made again, also when the clock of the machine
 
 test("the Tools are offered again while a Task is open, through a failure, and no more after its end", async () => {
   const live = new LiveTask();
-  platform.on("http-bridge", "GET", "/v1/hpke/tasks/order-1042", () => live.answer);
+  platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => live.answer);
   await host.offer(undefined);
   answerFirst(...Array.from({ length: timing.attempts }, () => refused(503, "SERVICE_UNAVAILABLE", "Try again")));
   host.serve("order-1042");
@@ -190,7 +190,7 @@ test("while a Task is open, no offer gets 240 seconds old, after which Duale AI 
   t.mock.method(globalThis, "clearInterval", () => {
     tick = () => undefined;
   });
-  platform.on("http-bridge", "GET", "/v1/hpke/tasks/order-1042", () => new LiveTask().answer);
+  platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => new LiveTask().answer);
   host = toolHost({ ...context, timing: TIMING });
   declare("lookup_stock");
   await host.offer(undefined);

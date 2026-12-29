@@ -12,7 +12,7 @@ import { checkOptions, signalOf } from "./result-schema.js";
 import type { LibrariesClient, Library, LibraryDocument } from "./types.js";
 import { readWire } from "./wire.js";
 
-/** The Libraries that the caller can reach. Each method checks its options before it sends anything. */
+/** The Libraries that the service account can access. Each method checks its options before it sends anything. */
 export function librariesClient(context: Context): LibrariesClient {
   const send = <T>(
     method: OutgoingRequest["method"],

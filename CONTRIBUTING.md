@@ -40,7 +40,7 @@ network access; loopback servers owned by the test are fine.
 **No import of a built-in Node module in `src/`.** The same files run in Cloudflare Workers
 and in a browser. `src/runtime.ts` asks for such a module at run time.
 
-**Use synthetic data.** Never put a real API token, Tenant or Agent identifier,
+**Use synthetic data.** Never put a real service token, Tenant or Agent identifier,
 customer record, Task objective, Tool argument, signed upload URL, or captured response
 in a test, issue, log, or fixture.
 

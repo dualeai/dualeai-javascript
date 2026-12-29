@@ -9,7 +9,7 @@ import type { AgentResponse, CallOptions, DualeAISDK } from "dualeai";
 import { TIMING, type Timing } from "../dist/context.js";
 import { connectedSdk } from "../dist/sdk.js";
 import { completed, LiveTask, timestamp } from "./support/live-task.ts";
-import { startPlatform, type Answer } from "./support/platform.ts";
+import { startPlatform, TASKS, type Answer } from "./support/platform.ts";
 import { problem } from "./support/shared.ts";
 
 const TASK_ID = "supplier-1042";
@@ -25,7 +25,7 @@ async function start(
 ): Promise<{ sdk: DualeAISDK; logged: unknown[][] }> {
   const platform = await startPlatform();
   let asked = 0;
-  platform.on("http-bridge", "GET", `/v1/hpke/tasks/${TASK_ID}`, () => {
+  platform.on("http-bridge", "GET", `${TASKS}/${TASK_ID}`, () => {
     asked += 1;
     const answer = answers[Math.min(asked, answers.length) - 1] ?? UNREACHABLE;
     return answer instanceof LiveTask ? answer.answer : answer;
@@ -153,7 +153,7 @@ for (const form of forms) {
       assertComesBackInSeconds(blocks[0]);
     });
 
-    test("ends without done when the program closes, so that the browser finds the next one", async (t) => {
+    test("ends without done when the SDK closes, so that the browser finds the next one", async (t) => {
       const { sdk, logged } = await start(t, [new LiveTask()]);
       const page = blocksOf(await form.open(t, sdk.openTask(TASK_ID), {}));
       await page.next();
@@ -347,7 +347,7 @@ test("toResponse(res) waits for a page that reads slowly", async (t) => {
     socket.pause();
     socket.write("GET / HTTP/1.1\r\nhost: page.test\r\nconnection: close\r\n\r\n");
   });
-  // More than the connection holds by itself: the rest waits in this program.
+  // More than the connection holds by itself: the rest waits in this process.
   const text = "x".repeat(5_000_000);
   duale.write(text);
   while (target?.writableNeedDrain !== true) await sleep(1);

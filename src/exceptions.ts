@@ -55,7 +55,7 @@ export class DualeAIError extends Error {
 }
 type ErrorFacts = Partial<Omit<DualeAIError, "name" | "message" | "stack">>;
 
-/** The token, the sign-in or a permission is refused. */
+/** The token, the sign-in or a permission is refused. A wrong `agentId` shows as a missing permission. */
 export class DualeAIAuthError extends DualeAIError {}
 /** Duale AI refused the request, such as a wrong value, or the ID of a Library that does not exist. */
 export class BusinessError extends DualeAIError {}

@@ -37,7 +37,7 @@ export function buildSdk(parts: Omit<Context, "closed">, closed: AbortController
 // This form comes first: in the other order, the compiler gives no type to the parameters of a `createProof` written in
 // the call.
 /**
- * For a person who is signed in, in place of an API token. See {@link SignInOptions}.
+ * For a person who is signed in, in place of a service token. See {@link SignInOptions}.
  *
  * @experimental For Duale AI's own applications. It can change in any version.
  */
@@ -57,5 +57,5 @@ export function connectedSdk(options: SDKOptions | SignInOptions | undefined, ti
 
 function refuseTool(): never {
   // A person's page would replace the Tools that the customer's server offers to the same Agent.
-  throw new ConfigurationError("tool() needs an API token: a program that signs a person in offers no Tool.", {});
+  throw new ConfigurationError("tool() needs a service token: an SDK that signs a person in offers no Tool.", {});
 }

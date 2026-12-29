@@ -15,11 +15,10 @@ import type { DualeAISDK } from "dualeai";
 import * as v from "valibot";
 import { z } from "zod";
 import { block, completed, LiveTask, timestamp, type TaskEvent } from "./support/live-task.ts";
-import { startPlatform } from "./support/platform.ts";
+import { startPlatform, TASKS } from "./support/platform.ts";
 import type { Platform } from "./support/platform.ts";
 import { quickSdk, quiet } from "./support/shared.ts";
 
-const TASKS = "/v1/hpke/tasks";
 const TASK = "order-1042";
 
 let platform: Platform;
@@ -66,7 +65,7 @@ test("a text comes back as it was written, as many times as it is read", async (
   const task = await sdk.ask("Say hello.", { taskId: TASK });
   assert.equal(await task.result(), "Hello.");
   assert.equal(await task.result(), "Hello.");
-  // Another program, or the same one after a restart.
+  // Another process, or the same one after a restart.
   assert.equal(await sdk.openTask(TASK).result(), "Hello.");
 });
 
