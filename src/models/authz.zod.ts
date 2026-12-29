@@ -12,25 +12,27 @@ export const authzSchema = generatedJsonSchema.meta({
   description: "Authorization grants and the identifiers that describe access to resources.",
 });
 /**
- * Group, user, or Agent Identity that a policy is bound to. Use a group, user, or agent prefix followed by one identifier. The value names one subject and accepts no wildcard pattern.
+ * Group, user, Agent Identity, or service account that a policy is bound to, written `{kind}:{id}`. It accepts no wildcard.
  */
 export const authzAuthzBindingSubjectSchema = z
   .string()
   .refine((value) => Array.from(value).length >= 3, "Enter at least 3 characters")
   .refine((value) => Array.from(value).length <= 300, "Use 300 characters or fewer")
   .refine(
-    (value) => value === "" || new RegExp("^(group|user|agent):[A-Za-z0-9][A-Za-z0-9_-]*$", "u").test(value),
+    (value) =>
+      value === "" || new RegExp("^(group|user|agent|service_account):[A-Za-z0-9][A-Za-z0-9_-]*$", "u").test(value),
     "Use the same format as group:019f521c-f000-7000-8000-000000000101",
   )
   .meta({
     minLength: 3,
     maxLength: 300,
     description:
-      "Group, user, or Agent Identity that a policy is bound to. Use a group, user, or agent prefix followed by one identifier. The value names one subject and accepts no wildcard pattern.",
+      "Group, user, Agent Identity, or service account that a policy is bound to, written `{kind}:{id}`. It accepts no wildcard.",
     examples: [
       "group:019f521c-f000-7000-8000-000000000101",
       "user:019f521c-f000-7000-8000-000000000201",
       "agent:finance",
+      "service_account:nightly-invoices",
     ],
   });
 /**
@@ -68,33 +70,30 @@ export const authzAuthzGrantDecisionSchema = z
     description: "Effect applied when a grant matches. A matching deny takes precedence over matching allows.",
   });
 /**
- * Identity or identity pattern that can receive a grant. It accepts every AuthzGrantSubject form. A grant to one user can also name that user by an identity-provider alias: `user:` followed by the alias. A wildcard pattern cannot use an alias.
+ * Who a grant names, never a group: `*` for every identity, `{kind}:*` for one kind, or `{kind}:{id}` for one user, Agent Identity, or service account. An ID can end with `*` to match a prefix.
  */
-export const authzAuthzGrantTargetSubjectSchema = z
+export const authzAuthzGrantSubjectSchema = z
   .string()
   .refine((value) => Array.from(value).length >= 1, "Enter a value")
   .refine((value) => Array.from(value).length <= 300, "Use 300 characters or fewer")
   .refine(
     (value) =>
       value === "" ||
-      new RegExp("^(\\*|user:[A-Za-z0-9][A-Za-z0-9|_-]*|(user|agent):([A-Za-z0-9][A-Za-z0-9_-]*\\*?|\\*))$", "u").test(
-        value,
-      ),
+      new RegExp("^(\\*|(user|agent|service_account):([A-Za-z0-9][A-Za-z0-9_-]*\\*?|\\*))$", "u").test(value),
     "Use a valid format",
   )
   .meta({
     minLength: 1,
     maxLength: 300,
     description:
-      "Identity or identity pattern that can receive a grant. It accepts every AuthzGrantSubject form. A grant to one user can also name that user by an identity-provider alias: `user:` followed by the alias. A wildcard pattern cannot use an alias.",
+      "Who a grant names, never a group: `*` for every identity, `{kind}:*` for one kind, or `{kind}:{id}` for one user, Agent Identity, or service account. An ID can end with `*` to match a prefix.",
   });
 /**
  * Grant to apply to a resource, including its subject, action pattern, and effect.
  */
 export const authzAuthzGrantInputSchema = generatedClosedObjectSchema({
-  subject: authzAuthzGrantTargetSubjectSchema.meta({
-    description:
-      "Identity or identity pattern that receives the grant. To name one user, you can also use that user's identity-provider alias.",
+  subject: authzAuthzGrantSubjectSchema.meta({
+    description: "Identity or identity pattern that receives the grant.",
   }),
   action: authzAuthzGrantActionSchema.meta({
     description: "Action or action prefix covered by the grant.",
@@ -105,23 +104,6 @@ export const authzAuthzGrantInputSchema = generatedClosedObjectSchema({
 }).meta({
   description: "Grant to apply to a resource, including its subject, action pattern, and effect.",
 });
-/**
- * Identity or identity pattern that a grant names, in canonical form. Use `*` for all identities, `{kind}:*` for every identity of one kind, or `{kind}:{identifier}` for one user or Agent Identity. To match an identifier prefix, end the identifier with a single trailing `*`. The value accepts no group subject and no identity-provider alias.
- */
-export const authzAuthzGrantSubjectSchema = z
-  .string()
-  .refine((value) => Array.from(value).length >= 1, "Enter a value")
-  .refine((value) => Array.from(value).length <= 300, "Use 300 characters or fewer")
-  .refine(
-    (value) => value === "" || new RegExp("^(\\*|(user|agent):([A-Za-z0-9][A-Za-z0-9_-]*\\*?|\\*))$", "u").test(value),
-    "Use a valid format",
-  )
-  .meta({
-    minLength: 1,
-    maxLength: 300,
-    description:
-      "Identity or identity pattern that a grant names, in canonical form. Use `*` for all identities, `{kind}:*` for every identity of one kind, or `{kind}:{identifier}` for one user or Agent Identity. To match an identifier prefix, end the identifier with a single trailing `*`. The value accepts no group subject and no identity-provider alias.",
-  });
 /**
  * Warning reported after a grant is created. The grant succeeded, and the warning blocks nothing: use it to review the grant's effect.
  */
@@ -177,21 +159,16 @@ export const authzAuthzPermissionActionSchema = z
     }),
     z.literal("agent:create").meta({
       title: "Create an Agent Identity",
-      description:
-        "Creates one Agent Identity in the tenant. An Agent Identity is the identity your application runs as.",
+      description: "Creates an Agent Identity, which runs your Tasks.",
     }),
     z.literal("agent:create_task").meta({
       title: "Create a Task",
       description:
         "Starts a Task on an Agent Identity. The request answers with the new Task's event stream, so it also needs `agent:read_task` on that Task.",
     }),
-    z.literal("agent:create_token").meta({
-      title: "Create an agent API token",
-      description: "Creates one API token for an Agent Identity.",
-    }),
     z.literal("agent:delete").meta({
       title: "Delete an Agent Identity",
-      description: "Deletes an Agent Identity, and recovers a deleted one.",
+      description: "Deletes an Agent Identity with its supplied service account, and recovers a deleted one.",
     }),
     z.literal("agent:deregister_process").meta({
       title: "Deregister an SDK process",
@@ -205,31 +182,19 @@ export const authzAuthzPermissionActionSchema = z
       title: "Assign Tool Sources to an Agent Identity",
       description: "Assigns and withdraws the Tool Sources that one Agent Identity can call.",
     }),
-    z.literal("agent:mint_token").meta({
-      title: "Get a platform token",
-      description: "Exchanges an Agent Identity's API token for a platform token.",
-    }),
     z.literal("agent:read").meta({
       title: "Read an Agent Identity",
       description:
-        "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are Tools that your application runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
+        "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are your own functions, which an SDK Tool Host runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
     }),
     z.literal("agent:read_task").meta({
       title: "Read a Task",
       description:
         "Reads a Task: its event stream, its result, and its Analytics records. An Executor is one part of a Task's work. Reading the memory that an Executor of the Task started with also needs `agent:view_memory`.",
     }),
-    z.literal("agent:read_token").meta({
-      title: "List agent API tokens",
-      description: "Lists an Agent Identity's API tokens without their values.",
-    }),
     z.literal("agent:register_tools").meta({
       title: "Register an SDK Tool catalog",
       description: "Registers the complete Tool catalog an SDK process offers for an Agent Identity.",
-    }),
-    z.literal("agent:revoke_token").meta({
-      title: "Revoke an agent API token",
-      description: "Revokes one API token of an Agent Identity.",
     }),
     z.literal("agent:stop_task").meta({
       title: "Stop a Task",
@@ -328,6 +293,10 @@ export const authzAuthzPermissionActionSchema = z
       title: "Write to a Library",
       description: "Creates a Library and its documents, changes metadata and tags, and restores trashed documents.",
     }),
+    z.literal("profile:create_service_token").meta({
+      title: "Create a service token",
+      description: "Creates a token of a service account.",
+    }),
     z.literal("profile:delete_group").meta({
       title: "Delete a group",
       description: "Deletes one tenant group.",
@@ -336,6 +305,10 @@ export const authzAuthzPermissionActionSchema = z
       title: "Delete a policy",
       description: "Deletes one tenant policy.",
     }),
+    z.literal("profile:delete_service_account").meta({
+      title: "Delete a service account",
+      description: "Deletes a service account and ends its tokens.",
+    }),
     z.literal("profile:delete_tenant").meta({
       title: "Delete the tenant",
       description: "Deletes the tenant.",
@@ -343,7 +316,7 @@ export const authzAuthzPermissionActionSchema = z
     z.literal("profile:manage_binding").meta({
       title: "Bind policies to subjects",
       description:
-        "Binds and unbinds a policy on one subject: a group, a Human Identity, or an Agent Identity. Granted on one subject, this action delegates the bindings of that subject alone, whatever its kind.",
+        "Binds a policy to a group, a user, an Agent Identity or a service account, and unbinds it. Given on one of them, it reaches that one only.",
     }),
     z.literal("profile:manage_group").meta({
       title: "Manage groups",
@@ -357,13 +330,17 @@ export const authzAuthzPermissionActionSchema = z
       title: "Manage policies",
       description: "Creates policies and replaces their action list.",
     }),
+    z.literal("profile:manage_service_account").meta({
+      title: "Manage service accounts",
+      description: "Creates service accounts, and changes their names and descriptions.",
+    }),
     z.literal("profile:manage_tenant").meta({
       title: "Manage the tenant",
       description: "Changes the tenant's own fields, and recovers a deleted tenant.",
     }),
     z.literal("profile:manage_tier").meta({
       title: "Manage supplied tiers",
-      description: "Adds tenant members to, and removes them from, the capability tiers that Duale AI supplies.",
+      description: "Adds users and service accounts to the capability tiers that Duale AI supplies, and removes them.",
     }),
     z.literal("profile:read_agent").meta({
       title: "Read the agent directory",
@@ -381,6 +358,14 @@ export const authzAuthzPermissionActionSchema = z
       title: "Read policies",
       description: "Reads one policy and lists the tenant's policies.",
     }),
+    z.literal("profile:read_service_account").meta({
+      title: "Read service accounts",
+      description: "Lists the service accounts, and opens each one.",
+    }),
+    z.literal("profile:read_service_token").meta({
+      title: "Read service tokens",
+      description: "Lists the tokens of a service account, without their values.",
+    }),
     z.literal("profile:read_tenant_administrators").meta({
       title: "Read a tenant's administrators",
       description:
@@ -390,6 +375,10 @@ export const authzAuthzPermissionActionSchema = z
       title: "Read all tenants",
       description:
         "Lists every tenant, including a deleted tenant that can still be recovered, with its name and its creation and deletion dates. A staff action: no tenant policy grants it.",
+    }),
+    z.literal("profile:revoke_service_token").meta({
+      title: "Revoke a service token",
+      description: "Revokes one token of a service account.",
     }),
     z.literal("tools:read_catalog").meta({
       title: "Read the Tool catalog",
@@ -453,7 +442,7 @@ export const authzAuthzResourceGrantSchema = generatedClosedObjectSchema({
     description: "Identifier of the resource covered by the grant. Treat the value as opaque.",
   }),
   subject: authzAuthzGrantSubjectSchema.meta({
-    description: "Canonical identity or identity pattern that receives the grant.",
+    description: "Identity or identity pattern that receives the grant.",
   }),
   action: authzAuthzGrantActionSchema.meta({
     description: "Action or action prefix covered by the grant.",
@@ -466,7 +455,7 @@ export const authzAuthzResourceGrantSchema = generatedClosedObjectSchema({
     description: "Unique identifier of this grant.",
   }),
   created_by: identityCanonicalActorSchema.meta({
-    description: "Canonical user or Agent Identity that created the grant.",
+    description: "User, Agent Identity, or service account that created the grant.",
   }),
   created_at: generatedFormats["date-time"].meta({
     format: "date-time",

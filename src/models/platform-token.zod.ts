@@ -8,6 +8,7 @@ import {
   generatedNullable,
   generatedOptional,
 } from "./runtime.js";
+import { identityCanonicalActorSchema } from "./identity.zod.js";
 import { tenantIdSchema } from "./tenant-id.zod.js";
 /**
  * Issuance of a platform token, and the values that come with it. The caller derives the token's pre-shared key instead of receiving it.
@@ -18,7 +19,7 @@ export const platformTokenSchema = generatedJsonSchema.meta({
     "Issuance of a platform token, and the values that come with it. The caller derives the token's pre-shared key instead of receiving it.",
 });
 /**
- * Duale AI assurance level of the sign-in that obtained this token. An Agent Identity reaches at most 'aal2'.
+ * Duale AI assurance level of the sign-in that obtained this token. A service account reaches at most 'aal2'.
  */
 export const platformTokenAssuranceLevelSchema = z
   .union([
@@ -30,16 +31,16 @@ export const platformTokenAssuranceLevelSchema = z
   ])
   .meta({
     description:
-      "Duale AI assurance level of the sign-in that obtained this token. An Agent Identity reaches at most 'aal2'.",
+      "Duale AI assurance level of the sign-in that obtained this token. A service account reaches at most 'aal2'.",
   });
 /**
- * Requests a platform token. A Human Identity identifies itself with an identity-provider access token. An Agent Identity identifies itself with its API token. The caller supplies the public half of a new ephemeral key pair.
+ * Requests a platform token. A user signs in with an identity-provider access token, and a service account with a service token. The caller supplies the public half of a new ephemeral key pair.
  */
 export const platformTokenPlatformTokenIssueRequestSchema = generatedClosedObjectSchema({
   tenant_id: generatedOptional(
     generatedNullable(tenantIdSchema).meta({
       description:
-        "Tenant that this token acts within. A Human Identity must send it, because it can hold several tenant memberships. An Agent Identity can omit it, because its API token already identifies its single tenant. When an Agent Identity sends a tenant, it must match that token's tenant.",
+        "Tenant that this token acts within. A user must send it. A service account can omit it, or send that of its service token.",
     }),
   ),
   client_public_key: z
@@ -51,7 +52,7 @@ export const platformTokenPlatformTokenIssueRequestSchema = generatedClosedObjec
     }),
 }).meta({
   description:
-    "Requests a platform token. A Human Identity identifies itself with an identity-provider access token. An Agent Identity identifies itself with its API token. The caller supplies the public half of a new ephemeral key pair.",
+    "Requests a platform token. A user signs in with an identity-provider access token, and a service account with a service token. The caller supplies the public half of a new ephemeral key pair.",
 });
 /**
  * Public identifier of one platform token, sent with every request made with it. It is not a secret.
@@ -74,9 +75,8 @@ export const platformTokenPlatformTokenIssueResponseSchema = generatedClosedObje
       description:
         "Public key of this issuance, 32 bytes as 64 lowercase hex characters. The caller completes the key exchange with this key and its own ephemeral private key.",
     }),
-  identity: z.string().meta({
-    description:
-      "Canonical subject that this token acts as, resolved at issuance: 'user:{user_id}' or 'agent:{agent_id}'. It never holds an identity-provider alias.",
+  identity: identityCanonicalActorSchema.meta({
+    description: "Identity that this token acts as: `user:{user_id}` or `service_account:{service_account_id}`.",
   }),
   tenant_id: tenantIdSchema.meta({
     description: "Tenant that every request made with this token acts within.",

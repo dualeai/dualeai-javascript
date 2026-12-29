@@ -12,7 +12,7 @@ import type { TaskId } from "./task-id.types.js";
 import type { Tool } from "./tool.types.js";
 import type { ToolCallId } from "./tool-call-id.types.js";
 /**
- * Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are Tools that your application runs.
+ * Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are your own functions, which an SDK Tool Host runs.
  */
 export type Bridge = GeneratedJsonValue;
 /**

@@ -1,5 +1,6 @@
 // Auto-generated from JSON schemas
 // ⚠️ Never edit manually
+import type { CanonicalActor } from "./identity.types.js";
 import type { GeneratedJsonValue } from "./runtime.js";
 import type { TenantId } from "./tenant-id.types.js";
 /**
@@ -7,11 +8,11 @@ import type { TenantId } from "./tenant-id.types.js";
  */
 export type PlatformToken = GeneratedJsonValue;
 /**
- * Duale AI assurance level of the sign-in that obtained this token. An Agent Identity reaches at most 'aal2'.
+ * Duale AI assurance level of the sign-in that obtained this token. A service account reaches at most 'aal2'.
  */
 export type AssuranceLevel = "aal1" | "aal2" | "aal3";
 /**
- * Requests a platform token. A Human Identity identifies itself with an identity-provider access token. An Agent Identity identifies itself with its API token. The caller supplies the public half of a new ephemeral key pair.
+ * Requests a platform token. A user signs in with an identity-provider access token, and a service account with a service token. The caller supplies the public half of a new ephemeral key pair.
  */
 export type PlatformTokenIssueRequest = { tenant_id?: TenantId | null | undefined; client_public_key: string };
 /**
@@ -24,7 +25,7 @@ export type PlatformTokenKeyIdentifier = string;
 export type PlatformTokenIssueResponse = {
   psk_id: PlatformTokenKeyIdentifier;
   issuer_public_key: string;
-  identity: string;
+  identity: CanonicalActor;
   tenant_id: TenantId;
   assurance_level: AssuranceLevel;
   valid_until: string;

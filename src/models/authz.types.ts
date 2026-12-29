@@ -8,7 +8,7 @@ import type { TenantId } from "./tenant-id.types.js";
  */
 export type Authz = GeneratedJsonValue;
 /**
- * Group, user, or Agent Identity that a policy is bound to. Use a group, user, or agent prefix followed by one identifier. The value names one subject and accepts no wildcard pattern.
+ * Group, user, Agent Identity, or service account that a policy is bound to, written `{kind}:{id}`. It accepts no wildcard.
  */
 export type AuthzBindingSubject = string;
 /**
@@ -20,21 +20,13 @@ export type AuthzGrantAction = string;
  */
 export type AuthzGrantDecision = "allow" | "deny";
 /**
- * Identity or identity pattern that can receive a grant. It accepts every AuthzGrantSubject form. A grant to one user can also name that user by an identity-provider alias: `user:` followed by the alias. A wildcard pattern cannot use an alias.
+ * Who a grant names, never a group: `*` for every identity, `{kind}:*` for one kind, or `{kind}:{id}` for one user, Agent Identity, or service account. An ID can end with `*` to match a prefix.
  */
-export type AuthzGrantTargetSubject = string;
+export type AuthzGrantSubject = string;
 /**
  * Grant to apply to a resource, including its subject, action pattern, and effect.
  */
-export type AuthzGrantInput = {
-  subject: AuthzGrantTargetSubject;
-  action: AuthzGrantAction;
-  effect: AuthzGrantDecision;
-};
-/**
- * Identity or identity pattern that a grant names, in canonical form. Use `*` for all identities, `{kind}:*` for every identity of one kind, or `{kind}:{identifier}` for one user or Agent Identity. To match an identifier prefix, end the identifier with a single trailing `*`. The value accepts no group subject and no identity-provider alias.
- */
-export type AuthzGrantSubject = string;
+export type AuthzGrantInput = { subject: AuthzGrantSubject; action: AuthzGrantAction; effect: AuthzGrantDecision };
 /**
  * Warning reported after a grant is created. The grant succeeded, and the warning blocks nothing: use it to review the grant's effect.
  */
@@ -54,17 +46,13 @@ export type AuthzPermissionAction =
   | "agent:continue_task"
   | "agent:create"
   | "agent:create_task"
-  | "agent:create_token"
   | "agent:delete"
   | "agent:deregister_process"
   | "agent:heartbeat"
   | "agent:manage_tools"
-  | "agent:mint_token"
   | "agent:read"
   | "agent:read_task"
-  | "agent:read_token"
   | "agent:register_tools"
-  | "agent:revoke_token"
   | "agent:stop_task"
   | "agent:update"
   | "agent:view_memory"
@@ -87,21 +75,27 @@ export type AuthzPermissionAction =
   | "library:read"
   | "library:upload"
   | "library:write"
+  | "profile:create_service_token"
   | "profile:delete_group"
   | "profile:delete_policy"
+  | "profile:delete_service_account"
   | "profile:delete_tenant"
   | "profile:manage_binding"
   | "profile:manage_group"
   | "profile:manage_member"
   | "profile:manage_policy"
+  | "profile:manage_service_account"
   | "profile:manage_tenant"
   | "profile:manage_tier"
   | "profile:read_agent"
   | "profile:read_group"
   | "profile:read_member"
   | "profile:read_policy"
+  | "profile:read_service_account"
+  | "profile:read_service_token"
   | "profile:read_tenant_administrators"
   | "profile:read_tenants"
+  | "profile:revoke_service_token"
   | "tools:read_catalog";
 /**
  * Lowercase name of an authorization policy. Separate words with hyphens or underscores.

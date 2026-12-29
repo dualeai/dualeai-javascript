@@ -2,7 +2,7 @@
 // ⚠️ Never edit manually
 import { z } from "zod";
 /**
- * Public identifier of an Agent Identity, unique within one Tenant. An Agent Identity is the identity your application runs as.
+ * Public identifier of an Agent Identity, unique within one Tenant. An Agent Identity is the identity that runs your Tasks.
  */
 export const agentIdSchema = z
   .string()
@@ -17,7 +17,7 @@ export const agentIdSchema = z
     maxLength: 50,
     title: "AgentId",
     description:
-      "Public identifier of an Agent Identity, unique within one Tenant. An Agent Identity is the identity your application runs as.",
+      "Public identifier of an Agent Identity, unique within one Tenant. An Agent Identity is the identity that runs your Tasks.",
     examples: ["agent-a", "agent-b"],
   });
 export default agentIdSchema;

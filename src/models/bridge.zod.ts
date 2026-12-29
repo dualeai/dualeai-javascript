@@ -21,12 +21,12 @@ import { taskIdSchema } from "./task-id.zod.js";
 import { toolCallIdSchema } from "./tool-call-id.zod.js";
 import { toolSchema } from "./tool.zod.js";
 /**
- * Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are Tools that your application runs.
+ * Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are your own functions, which an SDK Tool Host runs.
  */
 export const bridgeSchema = generatedJsonSchema.meta({
   title: "Bridge",
   description:
-    "Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are Tools that your application runs.",
+    "Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are your own functions, which an SDK Tool Host runs.",
 });
 /**
  * Reports that one SDK process is shutting down. Its Tools stay available for a short time after it stops.

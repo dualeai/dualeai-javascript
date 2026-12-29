@@ -9,9 +9,8 @@ export type {
   AuthzBindingSubject,
   AuthzGrantAction,
   AuthzGrantDecision,
-  AuthzGrantTargetSubject,
-  AuthzGrantInput,
   AuthzGrantSubject,
+  AuthzGrantInput,
   AuthzGrantWarning,
   AuthzGrantWriteResponse,
   AuthzGroupName,
@@ -27,9 +26,8 @@ export {
   authzAuthzBindingSubjectSchema,
   authzAuthzGrantActionSchema,
   authzAuthzGrantDecisionSchema,
-  authzAuthzGrantTargetSubjectSchema,
-  authzAuthzGrantInputSchema,
   authzAuthzGrantSubjectSchema,
+  authzAuthzGrantInputSchema,
   authzAuthzGrantWarningSchema,
   authzAuthzGrantWriteResponseSchema,
   authzAuthzGroupNameSchema,
@@ -108,8 +106,38 @@ export {
 } from "./capability.zod.js";
 export type { DocumentId } from "./document-id.types.js";
 export { documentIdSchema } from "./document-id.zod.js";
-export type { CanonicalActor, Identity } from "./identity.types.js";
-export { identityCanonicalActorSchema, identitySchema } from "./identity.zod.js";
+export type {
+  CanonicalActor,
+  Identities,
+  AgentIdentityResponse,
+  GroupMemberIdentityType,
+  GroupMembershipRule,
+  Origin,
+  GroupIdentityResponse,
+  IdentityKind,
+  IdentityListQuery,
+  ServiceAccountIdentityResponse,
+  MemberState,
+  UserIdentityResponse,
+  IdentityResponse,
+  IdentityListResponse,
+} from "./identity.types.js";
+export {
+  identityCanonicalActorSchema,
+  identitySchema,
+  identityAgentIdentityResponseSchema,
+  identityGroupMemberIdentityTypeSchema,
+  identityGroupMembershipRuleSchema,
+  identityOriginSchema,
+  identityGroupIdentityResponseSchema,
+  identityIdentityKindSchema,
+  identityIdentityListQuerySchema,
+  identityServiceAccountIdentityResponseSchema,
+  identityMemberStateSchema,
+  identityUserIdentityResponseSchema,
+  identityIdentityResponseSchema,
+  identityIdentityListResponseSchema,
+} from "./identity.zod.js";
 export type { JsonValue } from "./json-value.types.js";
 export { jsonValueSchema } from "./json-value.zod.js";
 export type { LibraryId } from "./library-id.types.js";
