@@ -2,7 +2,7 @@ import { DualeAIConnectionError } from "../exceptions.js";
 import type { JsonValue } from "../types.js";
 
 /** The services that take encrypted requests, each by its public path. */
-export type Service = "http-bridge" | "libraries";
+export type Service = "http-bridge" | "libraries" | "analytics";
 
 export interface OutgoingRequest {
   readonly method: "GET" | "POST" | "PATCH" | "DELETE";

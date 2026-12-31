@@ -5,14 +5,14 @@
 A Task is one request, with its own ID, instructions, deadline, and result. An Agent of Duale AI does the work:
 
 - **The Agent comes ready to work.** Every Task can search the web, run code, read your documents, split its work, and use what earlier Tasks taught the Agent. A safety check reads each action before it runs, and its result before the Agent does.
-- **You name no model.** Say how much accuracy, speed, and cost matter. Duale AI chooses among the models that your administrator enabled, from any maker, and tries another one when a model fails.
-- **The work outlives your process.** After a restart, the Task ID is enough to read, stop, or continue the Task. For 30 days, a retry with the same ID never starts it twice.
+- **You name no model.** Say how much accuracy, speed, and cost matter. Duale AI chooses among the models that your administrator enabled, from any maker, and tries another one when a model fails. For each Task, `llmCost()` estimates what your model providers charge.
+- **The work outlives your process.** After a restart, the Task ID is enough to check, read, stop, or continue the Task. For 30 days, a retry with the same ID never starts it twice.
 - **Your functions stay where they are.** A Task calls them in your own process, which keeps its keys and needs no public address.
 - **Your data is protected with nothing to set.** Requests and results are [encrypted end to end](https://duale.ai/en/docs/security/end-to-end-encryption) between the SDK and Duale AI, on top of HTTPS. What Duale AI stores stays [encrypted in the European Union, or on your servers](https://duale.ai/en/product/security), and trains no model.
 
 **Start:** [Before you begin](#before-you-begin) · [Install](#install) · [Run a first Task](#run-a-first-task)
 
-**Build:** [Result](#choose-the-form-of-the-result) · [Deadline, priority, and routing](#say-what-matters-for-a-task) · [Live text](#show-the-text-while-it-is-written) · [Web page](#show-a-task-in-a-web-page) · [Files](#send-files) · [Open, continue, or stop a Task](#open-a-task-again) · [Safe retry](#retry-without-a-second-task) · [Your functions](#let-a-task-call-your-functions) · [Libraries](#keep-documents-in-a-library) · [Tests](#test-without-a-network)
+**Build:** [Result](#choose-the-form-of-the-result) · [Deadline, priority, and routing](#say-what-matters-for-a-task) · [Live text](#show-the-text-while-it-is-written) · [Web page](#show-a-task-in-a-web-page) · [Files](#send-files) · [Open, continue, or stop a Task](#open-a-task-again) · [Status and LLM cost](#see-the-status-and-the-llm-cost-of-a-task) · [Safe retry](#retry-without-a-second-task) · [Your functions](#let-a-task-call-your-functions) · [Libraries](#keep-documents-in-a-library) · [Tests](#test-without-a-network)
 
 **Operate:** [Errors](#handle-a-failure) · [Configuration](#configure-the-sdk) · [Runtimes](#where-it-runs) · [Project links](#project-links)
 
@@ -195,16 +195,48 @@ The Task ID is enough, in any process that uses the same Agent:
 
 ```ts
 const task = sdk.openTask("order-1042-supplier", { result: Decision });
-console.log(await task.result());
+console.log(await task.result({ signal: AbortSignal.timeout(60_000) }));
 ```
 
 | Call                               | What it does                                                                                                                                                                                                                                                                                             |
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `task.result({ signal })`          | Waits for the end of the Task and gives its result. `signal` ends the wait, never the Task                                                                                                                                                                                                               |
+| `task.status({ signal })`          | Gives the status of the Task now, such as `running`. `null` when nothing is recorded                                                                                                                                                                                                                     |
+| `task.llmCost({ signal })`         | Estimates what your model providers charge for the Task. `null` when nothing is recorded, or when the Task was refused                                                                                                                                                                                   |
 | `task.next("And for 50 chairs?")`  | Starts a new Task that continues this one from the work done so far, even after a failure, unless the Task was refused before it started. It takes the options of `ask()`. Unless you give others, it keeps the `result`, `streaming`, and `routing` of this one, but never its `deadline` or `priority` |
 | `task.stop("Wrong supplier list")` | Asks Duale AI to end the Task. `result()` throws `TaskStoppedError` when it stopped                                                                                                                                                                                                                      |
 
 Save each result that you need for longer than 30 days. After that, or with a wrong ID, `result()` waits without an error, until `signal` ends the wait.
+
+## See the status and the LLM cost of a Task
+
+To see the status of a Task without waiting for its end, for example on a page of your own, call `status()`:
+
+```ts
+const outcome = await sdk.openTask("order-1042-supplier").status({ signal: AbortSignal.timeout(5_000) });
+if (outcome === null) {
+  console.log("Nothing is recorded"); // Just sent, waiting to start, a wrong ID, or more than a year old
+} else if (outcome.status === "failed") {
+  console.log(`Failed: ${outcome.errorCode}`);
+} else {
+  console.log(outcome.status); // Such as "running" or "completed"
+}
+```
+
+When Duale AI does not answer in time, this throws an error whose `name` is `TimeoutError`: make the call again.
+
+The Task is over when its status is `completed`, `failed`, `stopped`, or `outcome_not_recorded`.
+
+`llmCost()` estimates what your model providers charge for a Task:
+
+```ts
+const cost = await sdk.openTask("order-1042-supplier").llmCost({ signal: AbortSignal.timeout(5_000) });
+if (cost !== null) console.log(cost.byCurrency); // Such as { USD: 0.624213 }
+```
+
+The amount follows the [prices that your administrator set](https://duale.ai/en/docs/model-routing/plan-deployment#create-a-disabled-evaluation-route) for each model, and is not what Duale AI charges. A model call made before the model has its prices adds nothing. So an empty `byCurrency` means that the cost is unknown, not zero.
+
+To act as soon as a Task ends, wait for `result()`: for some seconds after it returned, both calls can still give `null`, and `status()` can say `running`. The amount can then grow while the Agent's memory learns from the Task, usually within minutes. So read it again before you store or invoice it. The reference explains [each status](https://duale.ai/en/docs/sdk/reference#status) and [what the cost covers](https://duale.ai/en/docs/sdk/reference#llm-cost).
 
 ## Retry without a second Task
 
@@ -302,9 +334,13 @@ test("fails when the wallet is empty", async () => {
 });
 ```
 
-The function can also call your Tools with `task.callTool()`, and write live text with `task.write()`. An error of your own that it throws comes out of `result()` as it is. For a failure of Duale AI, use `task.fail()`, `task.stop()`, or `task.disconnect()`.
+The function can also call your Tools with `task.callTool()`, write live text with `task.write()`, and give the Task a cost with `task.addLlmCost("USD", 0.42)`. An error of your own that it throws comes out of `result()` as it is. For a failure of Duale AI, use `task.fail()`, `task.stop()`, or `task.disconnect()`.
 
-Your Tools and the check of the schema really run. When your function returns a wrong type or field, `result()` throws a `ResultValidationError`, as it does for an Agent. A plain JSON Schema is checked by Duale AI alone, so not here. With Jest, use the `node` test environment and set `NODE_OPTIONS=--experimental-vm-modules`.
+Your Tools and the check of the schema really run. When your function returns a wrong type or field, `result()` throws a `ResultValidationError`, as it does for an Agent. A plain JSON Schema is checked by Duale AI alone, so not here.
+
+In the mock, `status()` and `llmCost()` change at once. Test the other answers too: `null`, with an ID that no request used, and `running`, read before your function returns.
+
+With Jest, use the `node` test environment and set `NODE_OPTIONS=--experimental-vm-modules`.
 
 ## Handle a failure
 
@@ -325,7 +361,7 @@ Each error of Duale AI is a `DualeAIError`, with these fields:
 | `LibraryUploadError`     | A file could not be opened, sent, or read. No Task started                                                                                                                      | When `retryable`, send the same `ask()` again, with `error.taskId`, or upload the files that `completedReceipts` lacks. Otherwise, correct what the message names                                |
 | `BusinessError`          | Duale AI refused the request                                                                                                                                                    | Correct the fields that `problemDetails.errors` names. For `NOT_FOUND`, check the ID                                                                                                             |
 | `DualeAIAuthError`       | The token or a permission is refused                                                                                                                                            | Check that `DUALEAI_AGENT_ID` names your Agent. Then ask your administrator for a new token, or for a service account with the [permission](https://duale.ai/en/docs/sdk/reference#task-actions) |
-| `DualeAIConnectionError` | No usable answer came. The Task can still be running                                                                                                                            | When `retryable`, send the same request again, with `error.taskId`. Otherwise, correct what the message names, such as the clock of the machine                                                  |
+| `DualeAIConnectionError` | No usable answer came. The Task can still be running                                                                                                                            | Make the same call again, with `error.taskId` for `ask()` and `next()`. When not `retryable`, first correct what the message names, such as the clock of the machine                             |
 | `ConfigurationError`     | A setting is missing or refused, such as the token, or the SDK cannot use the key that your endpoint gives: none of the trusted roots signed it, or this version cannot read it | Do what the message names: correct a setting, install another version, or replace the token. The SDK never retries this error                                                                    |
 
 A misspelled option, or a value that the SDK can check, throws a `TypeError` that says what to correct, before anything is sent. Duale AI checks the rest and refuses it with a `BusinessError`. The [error reference](https://duale.ai/en/docs/sdk/errors#task-outcomes) explains each code.
@@ -358,13 +394,13 @@ A misspelled option, or a value that the SDK can check, throws a `TypeError` tha
 | AWS Lambda and similar hosts                                         | Designed for them, and supported | From a path or from memory | In an [MCP server](#let-a-task-call-your-functions) |
 
 - On Workers, give the settings yourself: `createSdk({ token: env.DUALEAI_TOKEN, agentId: env.DUALEAI_AGENT_ID })`.
-- On a host that lives for one request, wait for `ask()` before you answer. With files, `ask()` can take minutes: call it in a background job, such as a queue.
+- On a host that lives for one request, wait for `ask()` before you answer. With files, `ask()` can take minutes: call it in a background job, such as a queue. To get the result later, call `status()` from a scheduled job, then `result()` after the Task is over.
 
 Pin the version that you test with, and follow the [release notes](https://github.com/dualeai/dualeai-javascript/releases): only the latest version gets security fixes.
 
 ## Project links
 
-- [Examples](https://github.com/dualeai/dualeai-javascript/tree/main/examples): each part of the SDK, ready to run
+- [Examples](https://github.com/dualeai/dualeai-javascript/tree/main/examples): the main uses of the SDK, ready to run
 - [Documentation](https://duale.ai/en/docs/sdk): concepts, limits, and permissions
 - [Data protection](https://duale.ai/en/docs/security/data-protection): where your data goes, and what is kept
 - [Python SDK](https://github.com/dualeai/dualeai-python)

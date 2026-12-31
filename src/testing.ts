@@ -5,6 +5,7 @@ import { consoleLogger } from "./config.js";
 import { TIMING } from "./context.js";
 import type { Timing } from "./context.js";
 import { abortable, isTaskEnd } from "./events/client.js";
+import type { TaskEnd } from "./events/client.js";
 import { lost } from "./events/transport.js";
 import type { OutgoingRequest, Service, Target, Transport } from "./events/transport.js";
 import type { ErrorCode } from "./exceptions.js";
@@ -27,8 +28,16 @@ import {
   libraryLibraryPatchRequestSchema,
 } from "./models/library.zod.js";
 import type { ProblemError } from "./models/problem-error.types.js";
+import type { PublicErrorCode } from "./models/public-error-code.types.js";
 import { publicErrorCodeSchema } from "./models/public-error-code.zod.js";
 import type { ResponseFormat } from "./models/response-format.types.js";
+import type {
+  TaskCostByCurrency,
+  TaskListLLMCostQueryRequest,
+  TaskListLLMCostResponse,
+} from "./models/task-llm-cost.types.js";
+import { taskLlmCostTaskCostByCurrencySchema } from "./models/task-llm-cost.zod.js";
+import type { TaskOutcome, TaskStatus } from "./models/task-outcome.types.js";
 import { taskStopTaskStopRequestSchema } from "./models/task-stop.zod.js";
 import { isJsonObject } from "./result-schema.js";
 import { buildSdk } from "./sdk.js";
@@ -48,6 +57,11 @@ export interface MockTask {
   callTool<Result = JsonObject | string>(name: string, input: object): Promise<Result>;
   /** Adds live text, for `streamText()`, when the request says `streaming: true`. */
   write(text: string): void;
+  /**
+   * Adds to the cost that `llmCost()` gives, such as `addLlmCost("USD", 0.42)`. Without it, `byCurrency` is empty. It
+   * also works after the end of the Task, when the cost can still grow.
+   */
+  addLlmCost(currency: string, amount: number): void;
   /**
    * Ends the Task as failed: `result()` throws a `TaskFailedError` with this code. Give one that a Task can end with.
    * `problemDetails.status` is always 500 here.
@@ -69,8 +83,21 @@ const SHORT: Timing = {
   stepMs: 1,
   closeMs: 1_000,
 };
-/** The failures after which a new Task with the same request can succeed. */
+/** The failures after which a new Task with the same request can succeed. Nothing enforces this list. */
 const RETRYABLE: ReadonlySet<ErrorCode> = new Set(["LLM_PROVIDERS_UNAVAILABLE", "PARENT_TASK_UNAVAILABLE"]);
+
+/** The failures that refuse a Task before it starts. Nothing enforces this list. */
+const REFUSALS: ReadonlySet<ErrorCode> = new Set([
+  "BILLING_LIMIT_EXCEEDED",
+  "PARENT_TASK_NOT_FOUND",
+  "PARENT_TASK_UNAVAILABLE",
+]);
+/** The status of a Task after each event that ends it. */
+const STATUS: Readonly<Record<TaskEnd["type"], TaskStatus>> = {
+  "task.completed": "completed",
+  "task.stopped": "stopped",
+  "task.error": "failed",
+};
 
 const now = (): string => new Date().toISOString();
 const inOneHour = (): string => new Date(Date.now() + 3_600_000).toISOString();
@@ -94,6 +121,13 @@ const failure = (code: ErrorCode): BridgeTaskErrorResponse => ({
   type: "task.error",
   timestamp: now(),
   data: { ...wordsOf(code), status: 500, error_code: code, retryable: RETRYABLE.has(code) },
+});
+
+/** A cost without its categories, which the SDK does not read. */
+const costIn = (currency: string, total_cost: number): TaskCostByCurrency => ({
+  currency,
+  total_cost,
+  categories: [],
 });
 
 /** An answer that refuses the request. */
@@ -142,15 +176,35 @@ function resultOf(returned: unknown, format: ResponseFormat | null): BridgeTaskR
   );
 }
 
-/** One Task: what the request asked for, and each event so far. */
+/** What the request of a Task asked for, each event so far, and its LLM cost. */
 interface HeldTask {
   readonly responseFormat: ResponseFormat | null;
   readonly streaming: boolean;
+  readonly startedAt: string;
   readonly events: string[];
-  /** No event follows: the Task ended, or the function of the test threw. */
-  over: boolean;
-  /** What that function threw: every later read of the Task throws it. */
+  /** By currency. */
+  readonly llmCosts: Map<string, number>;
+  /** The event that ended it. */
+  end?: TaskEnd;
+  /** What the function of the test threw: every later read of the Task throws it. */
   fault?: { readonly error: unknown };
+}
+/** No event follows: the Task ended, or the function of the test threw. */
+const isOver = ({ end, fault }: HeldTask): boolean => end !== undefined || fault !== undefined;
+
+/** The status of a Task at once: Duale AI takes some seconds. */
+function outcomeOf({ startedAt, end }: HeldTask): TaskOutcome {
+  // `failure()` takes no other word.
+  const code = end?.type === "task.error" ? (end.data.error_code as PublicErrorCode) : null;
+  return {
+    status: end === undefined ? "running" : STATUS[end.type],
+    public_error_code: code,
+    started_at: code !== null && REFUSALS.has(code) ? null : startedAt,
+    ended_at: end?.timestamp ?? null,
+    // The SDK reads neither of these two.
+    task_time_seconds: null,
+    observed_at: now(),
+  };
 }
 
 interface HeldLibrary {
@@ -185,7 +239,9 @@ class MockTransport implements Transport {
       .then(() =>
         service === "http-bridge"
           ? this.#bridge(signal, steps, read)
-          : this.#library(method, steps.slice(2), searchParams, read),
+          : service === "analytics"
+            ? this.#analytics(steps, read)
+            : this.#library(method, steps.slice(2), searchParams, read),
       )
       .catch((error: unknown) => {
         if (error instanceof Refusal) return error.response;
@@ -220,13 +276,34 @@ class MockTransport implements Transport {
     }
     const { reason } = heard(taskStopTaskStopRequestSchema, body);
     const accepted_at = now();
-    if (task?.over === false) {
+    if (task !== undefined && !isOver(task)) {
       this.#add(task, { type: "task.stopped", timestamp: accepted_at, cause: "stop_request", reason });
     }
     return Response.json({ task_id: name, accepted_at }, { status: 202 });
   }
 
-  /** Undefined for a Task that nobody asked for: as Duale AI, the mock waits for it. */
+  /** The path is `agents/<ID>/tasks/<ID>/status`, or the one of the costs, under `metrics`. */
+  #analytics([first, , , taskId = ""]: string[], body: unknown): Response {
+    if (first === "metrics") return Response.json(this.#llmCosts(body as TaskListLLMCostQueryRequest));
+    const task = this.#task(taskId);
+    if (task === undefined) throw notFound("Task");
+    return Response.json(outcomeOf(task));
+  }
+
+  /** A Task that never started has no cost. */
+  #llmCosts({ tasks }: TaskListLLMCostQueryRequest): TaskListLLMCostResponse {
+    return {
+      tasks: tasks.map((task) => {
+        const held = this.#task(task.task_id);
+        if (held === undefined || outcomeOf(held).started_at === null) return { result: "not_found", task };
+        const costs = [...held.llmCosts].sort(([one], [other]) => (one < other ? -1 : 1));
+        const cost_by_currency = costs.map(([currency, amount]) => costIn(currency, amount));
+        return { result: "found", task, cost_by_currency };
+      }),
+    };
+  }
+
+  /** Undefined for a Task that nobody asked for. */
   #task(taskId: string): HeldTask | undefined {
     const task = this.#tasks.get(taskId);
     // The test is wrong, not the code that it tests: its error comes out of the SDK as it is.
@@ -234,14 +311,17 @@ class MockTransport implements Transport {
     return task;
   }
 
-  /** Every event of a Task, then each new one until no more can come. */
+  /**
+   * Every event of a Task, then each new one until no more can come. Waits for a Task that nobody asked for, as Duale AI
+   * does.
+   */
   #follow(taskId: string, signal: AbortSignal): ReadableStream<Uint8Array> {
     const encoder = new TextEncoder();
     let next = 0;
     return new ReadableStream<Uint8Array>({
       pull: async (controller) => {
         let task = this.#tasks.get(taskId);
-        while (task === undefined || (next >= task.events.length && !task.over)) {
+        while (task === undefined || (next >= task.events.length && !isOver(task))) {
           await abortable(this.#news.promise, signal);
           task = this.#tasks.get(taskId);
         }
@@ -260,7 +340,7 @@ class MockTransport implements Transport {
 
   #add(task: HeldTask, data: BridgeSSEEvent["data"]): void {
     // This ends a function that goes on after its Task.
-    if (task.over) throw new Error("This Task is over");
+    if (isOver(task)) throw new Error("This Task is over");
     const event = { id: `${task.events.length + 1}:1`, data, timestamp: now() };
     // A refusal is a mistake in the function of the test, such as a stop without a reason.
     const { error } = bridgeBridgeSSEEventSchema.safeParse(event);
@@ -268,7 +348,7 @@ class MockTransport implements Transport {
       throw new TypeError(`Duale AI never sends such a "${data.type}".\n${z.prettifyError(error)}`);
     }
     task.events.push(`id: ${event.id}\nevent: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
-    task.over = isTaskEnd(data);
+    if (isTaskEnd(data)) task.end = data;
     this.#tell();
   }
 
@@ -287,8 +367,9 @@ class MockTransport implements Transport {
     const task: HeldTask = {
       responseFormat: request.response_format ?? parent?.responseFormat ?? null,
       streaming: request.response_stream ?? parent?.streaming ?? false,
+      startedAt: now(),
       events: [],
-      over: false,
+      llmCosts: new Map(),
     };
     this.#tasks.set(request.task_id, task);
     // Duale AI accepts the request, then waits for the parent until the deadline.
@@ -313,6 +394,17 @@ class MockTransport implements Transport {
           if (!task.streaming || text === "") return;
           this.#add(task, { type: "content.delta", delta: text, generation: 1, sequence: task.events.length });
         },
+        addLlmCost: (currency, amount) => {
+          const issue = taskLlmCostTaskCostByCurrencySchema.safeParse(costIn(currency, amount)).error?.issues[0];
+          if (issue !== undefined) {
+            // The schema has its own name for the amount.
+            const option = issue.path[0] === "currency" ? "currency" : "amount";
+            throw new TypeError(`Duale AI never gives such a cost: "${option}" is refused: ${issue.message}`);
+          }
+          const sum = (task.llmCosts.get(currency) ?? 0) + amount;
+          // Duale AI adds whole millionths: 0.1 and 0.2 make 0.3.
+          task.llmCosts.set(currency, Math.round(sum * 1e6) / 1e6);
+        },
         fail: (code) => end(failure(code)),
         stop: (cause, reason) => end({ type: "task.stopped", timestamp: now(), cause, reason }),
         disconnect: () => {
@@ -322,9 +414,8 @@ class MockTransport implements Transport {
       });
       end({ type: "task.completed", timestamp: now(), result: resultOf(returned, task.responseFormat) });
     } catch (error) {
-      if (task.over) return;
+      if (isOver(task)) return;
       task.fault = { error };
-      task.over = true;
       this.#tell();
     }
   }
@@ -448,6 +539,9 @@ class MockTransport implements Transport {
  * and no network, and reads nothing from the environment. An error of your own that it throws comes out of `result()` as
  * it is. For a failure of Duale AI, use `task.fail()`, `task.stop()` or `task.disconnect()`. A `TypeError` comes out too
  * when it returns nothing, or data for a request of text.
+ *
+ * `status()` and `llmCost()` change at once. Test the other answers too: null, with an ID that no request used, and
+ * `"running"`, read before your function returns.
  *
  * With Jest, run the tests in the `node` environment with `NODE_OPTIONS=--experimental-vm-modules`.
  */

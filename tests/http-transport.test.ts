@@ -121,7 +121,7 @@ test("on the way, a request shows the SDK and nothing of its content", async () 
   for (const { url, headers, body } of platform.outer) {
     assert.equal(headers["user-agent"], AGENT, url);
     assert.equal(headers["authorization"], url === EXCHANGE ? `Bearer ${platform.token}` : undefined);
-    const seen = Buffer.from(body).toString("latin1");
+    const seen = url + Buffer.from(body).toString("latin1");
     for (const secret of ["a secret plan", "/tasks", platform.token]) assert.ok(!seen.includes(secret), url);
   }
 });

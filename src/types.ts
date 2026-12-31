@@ -2,9 +2,11 @@
 // The public types, except the error classes, which are values too. The line above gives `AsyncDisposable` to a project
 // whose own `lib` lacks it.
 import type { StandardJSONSchemaV1, StandardSchemaV1 } from "@standard-schema/spec";
+import type { ErrorCode } from "./exceptions.js";
 import type { Capability } from "./models/capability.types.js";
 import type { PredefinedResponseFormat } from "./models/response-format.types.js";
 import type { PriorityClass } from "./models/priority-class.types.js";
+import type { TaskStatus } from "./models/task-outcome.types.js";
 
 export type { Capability, PriorityClass };
 
@@ -190,6 +192,32 @@ export interface JsonSchemaResult {
   streaming?: false | undefined;
 }
 
+/** The status of a Task, why it failed, and its times. */
+export interface TaskOutcome {
+  /**
+   * `"running"`, or how the Task ended: `"completed"`, `"stopped"` or `"failed"`, which never change once the Task has
+   * started. With `"outcome_not_recorded"`, the Task is over: call `result()`, with a time limit, to learn how it ended.
+   * A later version of Duale AI may add a word for a Task that is not over.
+   */
+  readonly status: TaskStatus | Other;
+  /** Why the Task is `"failed"`. Null for every other status, and when no reason is recorded. */
+  readonly errorCode: ErrorCode | null;
+  /** Null when the Task was refused before it started. */
+  readonly startedAt: Date | null;
+  /** When the Task ended or was refused. Null with `"running"` and `"outcome_not_recorded"`. */
+  readonly endedAt: Date | null;
+}
+
+/** An estimate of what your model providers charge for a Task. */
+export interface TaskLLMCost {
+  /**
+   * One amount for each currency, such as `{ USD: 0.624213 }`. Amounts in different currencies are never added
+   * together. A model call adds nothing when it was made before its Model Route had the prices that it needs, or when
+   * its endpoint reports no token usage. So an empty object means that the cost is unknown, not zero.
+   */
+  readonly byCurrency: Readonly<Record<string, number>>;
+}
+
 export interface TaskStopAccepted {
   readonly taskId: string;
   readonly acceptedAt: Date;
@@ -204,15 +232,47 @@ export interface ServerResponseLike {
   readonly destroyed: boolean;
 }
 
-/** One Task. It is an ID, not a connection: it reads only while you read, as many times as you want, for 30 days. */
+/**
+ * One Task. It is an ID, not a connection: it reads only while you read. Read it as many times as you want: its result
+ * for 30 days, its status and its cost for a year.
+ */
 export interface AgentResponse<T = string> {
   readonly taskId: string;
   /**
    * Waits for the end of the Task and gives its result. With a wrong ID, such as the ID of another Agent's Task, or
    * after 30 days, it waits without an error: `signal` ends the wait, never the Task. Throws a `TaskFailedError`, a
-   * `TaskStoppedError`, or a `ResultValidationError` when the result does not match the schema.
+   * `TaskStoppedError`, or a `ResultValidationError` when the result does not match the schema. A
+   * `DualeAIConnectionError` says nothing of the Task: call it again.
    */
   result(options?: CallOptions): Promise<T>;
+  /**
+   * Gives the status of the Task, without waiting for its end. Null when nothing is recorded: the Task was just sent,
+   * it waits to start, its ID is wrong, or it is more than a year old. After `result()` returned, this can still give
+   * null or say `"running"` for some seconds. To wait for the end, call `result()`.
+   *
+   * A Task that failed or stopped throws nothing here. Without the permission to read it, this throws a
+   * `DualeAIAuthError`. When Duale AI does not answer, it throws a `DualeAIConnectionError` after several tries, which
+   * can take minutes: `signal` limits them. With a limit of some seconds, that is a `TimeoutError` instead.
+   *
+   * A Task ID used again after 30 days gives the earlier Task until the new one is recorded: `startedAt` tells them
+   * apart.
+   */
+  status(options?: CallOptions): Promise<TaskOutcome | null>;
+  /**
+   * Estimates what your model providers charge for the Task, at the prices of your Model Routes. It covers the Task's
+   * work, its safety checks, and what the Agent's memory brings into the Task and learns from it. It is not what Duale
+   * AI charges.
+   *
+   * The amount can still grow after the Task ends, while the memory learns from it: read it again later, before you
+   * store or invoice it. A `next()` is a Task of its own, with its own cost.
+   *
+   * Null when `status()` gives it, which can last some seconds after `result()` returned, and for a Task refused before
+   * it started. A Task ID used again after 30 days gives the earlier Task's cost until the start of the new one is
+   * recorded.
+   *
+   * Throws as `status()` does, and `signal` limits it too.
+   */
+  llmCost(options?: CallOptions): Promise<TaskLLMCost | null>;
   /**
    * The whole text so far, each time it changes: show it in place of the one before. The last one is the final text, or
    * the loop throws as `result()` does. With a schema there is no text, and it throws a `TypeError`.

@@ -60,8 +60,9 @@ export class DualeAIAuthError extends DualeAIError {}
 /** Duale AI refused the request, such as a wrong value, or the ID of a Library that does not exist. */
 export class BusinessError extends DualeAIError {}
 /**
- * No usable answer came, and the Task can still be running. When `retryable`, send the same request again, with the
- * `taskId` of this error. Otherwise, correct what the message names, such as the clock of the machine.
+ * No usable answer came, and the Task can still be running. When `retryable`, make the same call again, with the
+ * `taskId` of this error for `ask()` and `next()`. Otherwise, correct what the message names, such as the clock of the
+ * machine.
  */
 export class DualeAIConnectionError extends DualeAIError {}
 /** A setting is missing or refused, or the SDK cannot trust or read the key of the endpoint. */

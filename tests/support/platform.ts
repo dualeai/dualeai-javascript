@@ -91,7 +91,7 @@ export const TASKS = "/v1/hpke/tenants/acme/agents/stock-desk/tasks";
 const NONCE = "nonce-1";
 /** What a test gives as `accessToken` for a person. The proof that goes with it is `<method> <url> <nonce>`. */
 export const ACCESS_TOKEN = "person-access-token";
-const SERVICES: readonly Service[] = ["http-bridge", "libraries"];
+const SERVICES: readonly Service[] = ["http-bridge", "libraries", "analytics"];
 const encoder = new TextEncoder();
 
 const ROOT = new URL("root.public.pem", import.meta.url);
@@ -145,7 +145,7 @@ export async function startPlatform(): Promise<Platform> {
   const credentials = new Map<string, { psk: string; identity: string }>();
   const opened = new Set<string>();
   const failures: unknown[] = [];
-  let keys: Record<Service, SignedKey> = { "http-bridge": KEYS[0], libraries: KEYS[1] };
+  let keys: Record<Service, SignedKey> = { "http-bridge": KEYS[0], libraries: KEYS[1], analytics: KEYS[1] };
   let skewMs = 0;
   let interceptor: Interceptor = () => undefined;
 
@@ -272,10 +272,9 @@ export async function startPlatform(): Promise<Platform> {
         one.method === method &&
         (typeof one.path === "string" ? one.path === path.split("?", 1)[0] : one.path.test(path)),
     );
-    const answer: Answer =
-      route === undefined
-        ? { status: 404, json: problem(404, "NOT_FOUND", `This test gives no answer to ${method} ${path}`) }
-        : await route.answer(request);
+    // A code of its own: "NOT_FOUND" is an answer to status(), which would hide a wrong address.
+    const none = problem(404, "NO_ANSWER_IN_THIS_TEST", `This test gives no answer to ${method} ${path}`);
+    const answer: Answer = route === undefined ? { status: 404, json: none } : await route.answer(request);
     if ("cut" in answer) {
       response.socket?.destroy();
     } else if ("events" in answer) {
@@ -392,7 +391,8 @@ export async function startPlatform(): Promise<Platform> {
       credentials.clear();
     },
     rotateKey() {
-      keys = { "http-bridge": keys.libraries, libraries: keys["http-bridge"] };
+      const { "http-bridge": bridge, libraries } = keys;
+      keys = { "http-bridge": libraries, libraries: bridge, analytics: bridge };
     },
     clockSkew(ms) {
       skewMs = ms;

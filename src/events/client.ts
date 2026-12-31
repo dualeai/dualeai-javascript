@@ -225,26 +225,31 @@ export function answerError(status: number, problem: ProblemDetailsWire | null):
     problemDetails: problem === null ? null : publicDetails(problem),
   });
 }
+/** A refused request, and a refused Task in the answer to a list, read alike. */
+export const REFUSED = "Duale AI refused the token or a permission.";
+
 function answerMeaning(status: number): [typeof DualeAIError, string] {
-  if (status === 401 || status === 403) return [DualeAIAuthError, "Duale AI refused the token or a permission."];
+  if (status === 401 || status === 403) return [DualeAIAuthError, REFUSED];
   // The request itself is right, so this is no BusinessError.
   if (status === 429) return [DualeAIConnectionError, "Duale AI received too many requests at once."];
   if (status >= 400 && status < 500) return [BusinessError, "Duale AI refused the request."];
   return [DualeAIConnectionError, "Duale AI could not answer."];
 }
 
-/** The error of a request that names the Agent. A wrong Agent is refused in the words of a missing permission. */
+/** A service token does not say which Agent works, and a wrong Agent is refused in the words of a missing permission. */
+export const CHECK_THE_AGENT =
+  "Check the Agent: DUALEAI_AGENT_ID or createSdk({ agentId }) names it, by the ID on its page in the Platform. Without this setting, the SDK uses the ID of the token's service account.";
+
+/** The error of a request that names the Agent. */
 function agentError(status: number, problem: ProblemDetailsWire | null): DualeAIError {
   const error = answerError(status, problem);
-  if (status !== 403) return error;
-  const check =
-    "Check the Agent: DUALEAI_AGENT_ID or createSdk({ agentId }) names it, by the ID on its page in the Platform. Without this setting, the SDK uses the ID of the token's service account.";
-  return new DualeAIAuthError(`${error.message} ${check}`, error);
+  return status === 403 ? new DualeAIAuthError(`${error.message} ${CHECK_THE_AGENT}`, error) : error;
 }
 
 /** What Duale AI says of a failure: each refused field with its reason, and when to come back. */
 function explanation({ detail, errors, retry_after_seconds: seconds }: ProblemDetailsWire): string {
   const sentences = [detail];
+  // TODO: a `message` that repeats `detail` is said twice: "Permission denied. Permission denied." Say it once.
   for (const { field, message } of errors ?? []) sentences.push(field == null ? message : `${field}: ${message}`);
   if (seconds != null) sentences.push(`Try again in ${seconds} s`);
   return sentences.map((sentence) => (sentence.endsWith(".") ? sentence : `${sentence}.`)).join(" ");

@@ -274,7 +274,7 @@ describe("how the function ends the Task", () => {
     declareStock(sdk, () => 8);
     const task = await sdk.ask("Can we ship?", { taskId: "order-1042" });
     const again = () => sdk.ask("Can we ship?", { taskId: "order-1042" });
-    for (const call of [() => task.result(), again]) {
+    for (const call of [() => task.result(), () => task.status(), () => task.llmCost(), again]) {
       await assert.rejects(call, (error) => {
         assert.ok(error instanceof DualeAIConnectionError);
         assert.equal(error.taskId, "order-1042");
@@ -300,6 +300,15 @@ describe("how the function ends the Task", () => {
     await assert.rejects(async () => {
       for await (const text of task.streamText()) assert.equal(text, "Hel");
     }, same);
+    await assert.rejects(task.status(), same);
+    await assert.rejects(task.llmCost(), same);
+    // While somebody already waits for the result.
+    const gate = Promise.withResolvers<undefined>();
+    const late = await createMockSdk(() => gate.promise.then(agent)).ask("Greet.");
+    const result = late.result({ signal: AbortSignal.timeout(5_000) });
+    assert.equal((await late.status())?.status, "running");
+    gate.resolve(undefined);
+    await assert.rejects(result, same);
   });
 
   it("cannot say what Duale AI never says", async () => {
@@ -311,6 +320,119 @@ describe("how the function ends the Task", () => {
       resultOf((task) => task.fail("NO_SUCH_CODE")),
       /no error code "NO_SUCH_CODE"/,
     );
+    for (const [currency, amount, says] of [
+      ["usd", 0.42, /never gives such a cost[^]*"currency"/],
+      ["USD", -0.42, /never gives such a cost[^]*"amount"/],
+      ["USD", Number.NaN, /never gives such a cost[^]*"amount"/],
+    ] as const) {
+      const cost = resultOf((task) => {
+        task.addLlmCost(currency, amount);
+        return "Done.";
+      });
+      await assert.rejects(cost, { name: "TypeError", message: says });
+    }
+  });
+});
+
+describe("status()", () => {
+  /** One Task, once `result()` gave its result or threw. */
+  const over = async (agent: (task: MockTask) => unknown) => {
+    const task = await createMockSdk(agent).ask("Work.");
+    await task.result().catch(() => undefined);
+    return task;
+  };
+
+  it("says that a Task runs, then how it ended, with its times", async () => {
+    const answer = Promise.withResolvers<string>();
+    const before = Date.now();
+    const task = await createMockSdk(() => answer.promise).ask("Work.");
+    const running = await task.status();
+    assert.ok(running?.startedAt);
+    const { startedAt } = running;
+    assert.deepEqual(running, { status: "running", errorCode: null, startedAt, endedAt: null });
+    answer.resolve("Done.");
+    await task.result();
+    const ended = await task.status();
+    assert.ok(ended?.endedAt);
+    const { endedAt } = ended;
+    assert.deepEqual(ended, { status: "completed", errorCode: null, startedAt, endedAt });
+    const times = [before, startedAt, endedAt, Date.now()].map(Number);
+    assert.ok(
+      times.every((time, index) => index === 0 || time >= (times[index - 1] ?? 0)),
+      String(times),
+    );
+  });
+
+  it("says why a Task failed, and nothing of why it stopped", async () => {
+    const failed = await (await over((task) => task.fail("TASK_DEADLINE_EXCEEDED"))).status();
+    assert.deepEqual([failed?.status, failed?.errorCode], ["failed", "TASK_DEADLINE_EXCEEDED"]);
+    assert.ok(failed?.startedAt instanceof Date && failed.endedAt instanceof Date);
+    const stopped = await (await over((task) => task.stop("wallet_empty", "The wallet is empty"))).status();
+    assert.deepEqual([stopped?.status, stopped?.errorCode], ["stopped", null]);
+    assert.ok(stopped?.startedAt instanceof Date && stopped.endedAt instanceof Date);
+  });
+
+  it("gives no start to a Task that was refused before it started, which has no cost", async () => {
+    const sdk = createMockSdk(() => "Done.");
+    for (const [code, task] of [
+      ["BILLING_LIMIT_EXCEEDED", await over((task) => task.fail("BILLING_LIMIT_EXCEEDED"))],
+      ["PARENT_TASK_NOT_FOUND", await over((task) => task.fail("PARENT_TASK_NOT_FOUND"))],
+      // Nobody asked for the Task that this one continues.
+      ["PARENT_TASK_UNAVAILABLE", await sdk.openTask("order-1042").next("And then?")],
+    ] as const) {
+      const outcome = await task.status();
+      assert.ok(outcome?.endedAt instanceof Date);
+      const { endedAt } = outcome;
+      assert.deepEqual(outcome, { status: "failed", errorCode: code, startedAt: null, endedAt });
+      assert.equal(await task.llmCost(), null);
+    }
+  });
+
+  it("gives null for a Task that nobody asked for", async () => {
+    const sdk = createMockSdk(() => "Done.");
+    await sdk.ask("Work.", { taskId: "order-1042" });
+    assert.equal(await sdk.openTask("order-1043").status(), null);
+  });
+});
+
+describe("llmCost()", () => {
+  it("adds what the function gives in each currency, also after the end of the Task", async () => {
+    let played: MockTask | undefined;
+    const sdk = createMockSdk((task) => {
+      played = task;
+      task.addLlmCost("USD", 0.1);
+      task.addLlmCost("EUR", 0.000104);
+      // Duale AI counts whole millionths, and this rounds to none.
+      task.addLlmCost("EUR", 0.0000004);
+      task.addLlmCost("USD", 0.2);
+      return "Done.";
+    });
+    const task = await sdk.ask("Work.");
+    await task.result();
+    assert.deepEqual(await task.llmCost(), { byCurrency: { EUR: 0.000104, USD: 0.3 } });
+    // The memory of the Agent learns from it.
+    played?.addLlmCost("USD", 0.05);
+    // Duale AI gives the currencies in alphabetical order.
+    assert.deepEqual(Object.entries((await task.llmCost())?.byCurrency ?? {}), [
+      ["EUR", 0.000104],
+      ["USD", 0.35],
+    ]);
+  });
+
+  it("gives the Task that continues another a cost of its own, and none is known", async () => {
+    const sdk = createMockSdk((task) => {
+      if (task.parentTaskId === null) task.addLlmCost("USD", 0.42);
+      return "Done.";
+    });
+    const following = await (await sdk.ask("Work.")).next("And then?");
+    await following.result();
+    assert.deepEqual(await following.llmCost(), { byCurrency: {} });
+  });
+
+  it("gives null for a Task that nobody asked for", async () => {
+    const sdk = createMockSdk(() => "Done.");
+    await sdk.ask("Work.", { taskId: "order-1042" });
+    assert.equal(await sdk.openTask("order-1043").llmCost(), null);
   });
 });
 

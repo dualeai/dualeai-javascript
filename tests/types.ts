@@ -13,7 +13,9 @@ import type {
   Schema,
   ResultWord,
   RoutingPolicy,
+  TaskLLMCost,
   TaskOptions,
+  TaskOutcome,
 } from "dualeai";
 import * as v from "valibot";
 import { z } from "zod";
@@ -106,6 +108,64 @@ export function openedAsText(): AgentResponse {
   const task = sdk.openTask(taskId);
   exactly<AgentResponse>()(task);
   return task;
+}
+
+// ---- The status of a Task
+export async function statusOfATask(): Promise<void> {
+  const task = sdk.openTask(taskId, { result: Decision });
+  exactly<TaskOutcome | null>()(await task.status({ signal }));
+}
+/** Each word is accepted, and so is any later one: `tsc` never says that a word is missing here. */
+export function inWords(outcome: TaskOutcome | null): string {
+  if (outcome === null) return "Nothing is recorded yet";
+  const { status, errorCode, startedAt, endedAt } = outcome;
+  exactly<Date | null>()(startedAt);
+  exactly<Date | null>()(endedAt);
+  switch (status) {
+    case "running":
+      return `Runs since ${startedAt?.toISOString() ?? ""}`;
+    case "completed":
+    case "stopped":
+      return `${status} at ${endedAt?.toISOString() ?? ""}`;
+    case "failed":
+      return errorCode === "BILLING_LIMIT_EXCEEDED" ? "Reload the wallet" : (errorCode ?? "failed");
+    case "outcome_not_recorded":
+      return "How it ended is not recorded";
+    default:
+      exactly<string>()(status);
+      return status;
+  }
+}
+export function noOutcome(outcome: TaskOutcome): unknown[] {
+  return [
+    // @ts-expect-error -- it is null while nothing is recorded
+    sdk.openTask(taskId).status() satisfies Promise<TaskOutcome>,
+    // @ts-expect-error -- the end can be missing
+    outcome.endedAt.getTime(),
+    // @ts-expect-error -- a record that was read does not change
+    (outcome.status = "completed"),
+  ];
+}
+
+// ---- The LLM cost of a Task
+export async function costOfATask(): Promise<void> {
+  const cost = await sdk.openTask(taskId, { result: Decision }).llmCost({ signal });
+  exactly<TaskLLMCost | null>()(cost);
+  if (cost === null) return;
+  for (const [currency, amount] of Object.entries(cost.byCurrency)) {
+    exactly<string>()(currency);
+    exactly<number>()(amount);
+  }
+}
+export function noAmount(cost: TaskLLMCost): unknown[] {
+  return [
+    // @ts-expect-error -- it is null while no Task that started is recorded
+    sdk.openTask(taskId).llmCost() satisfies Promise<TaskLLMCost>,
+    // @ts-expect-error -- no cost can be known in this currency
+    cost.byCurrency["USD"].toFixed(2),
+    // @ts-expect-error -- a record that was read does not change
+    (cost.byCurrency["USD"] = 0),
+  ];
 }
 
 // ---- What the request can say

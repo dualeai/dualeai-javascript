@@ -5,7 +5,10 @@ import type { Logger } from "./types.js";
 export interface Timing {
   /** Tries of one call, and connections in a row that bring nothing, before an error. */
   readonly attempts: number;
-  /** For each try of a call that is not a stream. */
+  /**
+   * For each try of a call that is not a stream. Longer than the time after which Duale AI gives up a read: its answer
+   * then says so, and the read is not sent again.
+   */
   readonly callMs: number;
   /** Without a sign of life, a stream is opened again. */
   readonly silenceMs: number;
@@ -23,12 +26,14 @@ export interface Timing {
    * leaves time for another try.
    */
   readonly offerMs: number;
+  // TODO: by default, this is all the time that Kubernetes gives a process to end, so a call that uses it all is cut
+  // before its answer leaves. Take the 20 seconds of the Python SDK, here and in each public text that says 30.
   /** For the Tool calls that still run when `close()` is called. */
   readonly closeMs: number;
 }
 export const TIMING: Timing = {
   attempts: 5,
-  callMs: 60_000,
+  callMs: 75_000,
   silenceMs: 60_000,
   firstWaitMs: 1_000,
   lastWaitMs: 10_000,

@@ -294,6 +294,11 @@ for (const { what, at, work } of [
     work: (sdk: DualeAISDK) => sdk.openTask("order-1042").result(),
   },
   {
+    what: "its status",
+    at: { service: "analytics", method: "GET", path: "/v1/hpke/agents/stock-desk/tasks/order-1042/status" },
+    work: (sdk: DualeAISDK) => sdk.openTask("order-1042").status(),
+  },
+  {
     what: "its stop",
     at: { service: "http-bridge", method: "POST", path: `${TASKS}/order-1042/stop` },
     work: (sdk: DualeAISDK) => sdk.openTask("order-1042").stop("Wrong list"),

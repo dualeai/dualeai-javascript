@@ -104,8 +104,12 @@ export {
   capabilityTaskCapabilityScoreSchema,
   capabilityCapabilityScoreSchema,
 } from "./capability.zod.js";
+export type { Currency } from "./currency.types.js";
+export { currencySchema } from "./currency.zod.js";
 export type { DocumentId } from "./document-id.types.js";
 export { documentIdSchema } from "./document-id.zod.js";
+export type { ExecutorId } from "./executor-id.types.js";
+export { executorIdSchema } from "./executor-id.zod.js";
 export type {
   CanonicalActor,
   Identities,
@@ -240,6 +244,50 @@ export type { RoutingPolicy } from "./routing-policy.types.js";
 export { routingPolicySchema } from "./routing-policy.zod.js";
 export type { TaskId } from "./task-id.types.js";
 export { taskIdSchema } from "./task-id.zod.js";
+export type {
+  TaskRef,
+  TaskLLMCostForbidden,
+  LLMCostCategory,
+  LLMCostByCategory,
+  TaskCostByCurrency,
+  TaskLLMCostFound,
+  TaskLLMCostNotFound,
+  TaskLLMCostEntry,
+  TaskListLLMCostResponse,
+  TaskModelUsage,
+  TaskLLMUsage,
+  ExecutorLLMCostFound,
+  ExecutorLLMCostNotFound,
+  ExecutorLLMCostEntry,
+  ExecutorListLLMCostResponse,
+  TaskLLMCostsResponse,
+  ExecutorListLLMCostQueryRequest,
+  TaskListLLMCostQueryRequest,
+  TaskLLMCostsQueryRequest,
+} from "./task-llm-cost.types.js";
+export {
+  taskLlmCostTaskRefSchema,
+  taskLlmCostTaskLLMCostForbiddenSchema,
+  taskLlmCostLLMCostCategorySchema,
+  taskLlmCostLLMCostByCategorySchema,
+  taskLlmCostTaskCostByCurrencySchema,
+  taskLlmCostTaskLLMCostFoundSchema,
+  taskLlmCostTaskLLMCostNotFoundSchema,
+  taskLlmCostTaskLLMCostEntrySchema,
+  taskLlmCostTaskListLLMCostResponseSchema,
+  taskLlmCostTaskModelUsageSchema,
+  taskLlmCostTaskLLMUsageSchema,
+  taskLlmCostExecutorLLMCostFoundSchema,
+  taskLlmCostExecutorLLMCostNotFoundSchema,
+  taskLlmCostExecutorLLMCostEntrySchema,
+  taskLlmCostExecutorListLLMCostResponseSchema,
+  taskLlmCostSchema,
+  taskLlmCostExecutorListLLMCostQueryRequestSchema,
+  taskLlmCostTaskListLLMCostQueryRequestSchema,
+  taskLlmCostTaskLLMCostsQueryRequestSchema,
+} from "./task-llm-cost.zod.js";
+export type { TaskStartedAt, TaskStatus, TaskOutcome } from "./task-outcome.types.js";
+export { taskOutcomeTaskStartedAtSchema, taskOutcomeTaskStatusSchema, taskOutcomeSchema } from "./task-outcome.zod.js";
 export type { TaskStop, TaskStopAccepted, TaskStopRequest } from "./task-stop.types.js";
 export { taskStopSchema, taskStopTaskStopAcceptedSchema, taskStopTaskStopRequestSchema } from "./task-stop.zod.js";
 export type { TenantId } from "./tenant-id.types.js";
