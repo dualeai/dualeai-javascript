@@ -18,6 +18,7 @@ export function buildSdk(parts: Omit<Context, "closed">, closed: AbortController
   const close = async (): Promise<void> => {
     await tools.close();
     closed.abort(new DualeAIConnectionError("The SDK was closed before this call ended. close() stops no Task.", {}));
+    parts.transport.close();
   };
   return {
     // Here and below, the type follows the option `result`, which `resultReader()` checks.

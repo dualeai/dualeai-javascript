@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { inspect, promisify } from "node:util";
+import { gzipSync } from "node:zlib";
+import { RESPONSE_MEDIA_TYPE } from "@dualeai/hpke-http/node";
 import { createSdk } from "dualeai";
 import { resolveConfig } from "../dist/config.js";
 import { httpTransport } from "../dist/events/http-transport.js";
@@ -15,6 +17,11 @@ const EXCHANGE = "https://platform.test/profile/v1/raw/platform-token";
 const BRIDGE = "https://platform.test/http-bridge/v1/hpke";
 const MEBIBYTE = 1024 * 1024;
 const waiting = new AbortController().signal;
+const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as {
+  version: string;
+};
+/** How the SDK names itself. */
+const AGENT = `dualeai-js/${version}`;
 
 let platform: Platform;
 let transport: Transport;
@@ -52,6 +59,15 @@ async function failureOf(work: Promise<unknown>): Promise<DualeAIError> {
   assert.ok(error instanceof DualeAIError, inspect(error));
   return error;
 }
+const hrefOf = (input: RequestInfo | URL): string => new URL(input instanceof Request ? input.url : input).href;
+/** Stops the clock of this computer at a whole second, as the encryption tells the time. The result moves it. */
+function stopClock(t: TestContext): (ms: number) => void {
+  let now = Math.floor(Date.now() / 1_000) * 1_000;
+  t.mock.method(Date, "now", () => now);
+  return (ms) => {
+    now += ms;
+  };
+}
 function twenty(): Promise<number[]> {
   return Promise.all(Array.from({ length: 20 }, async () => (await send(transport, `${TASKS}/task-0001`)).status));
 }
@@ -72,7 +88,7 @@ test("a service reads the request that was given, and its answer comes back", as
       service: "http-bridge",
       method: "POST",
       path: TASKS,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "user-agent": AGENT },
       body: { objective: "Compare the offers — été 🚚", files: [] },
       identity: "service_account:stock-desk",
     },
@@ -96,17 +112,14 @@ test("a stream gives its events as they come, and asks for the ones after the la
     gate.resolve(undefined); // the second event leaves only after the first was read
   }
   assert.equal(texts.join(""), "id: 8\ndata: first\n\nid: 9\ndata: second\n\n");
-  assert.deepEqual(platform.received[0]?.headers, { "last-event-id": "7" });
+  assert.deepEqual(platform.received[0]?.headers, { "last-event-id": "7", "user-agent": AGENT });
 });
 
 test("on the way, a request shows the SDK and nothing of its content", async () => {
   await send(transport, TASKS, { method: "POST", body: { objective: "a secret plan" } });
   assert.deepEqual(sent(), { exchanges: 1, keys: 1, requests: 1 });
-  const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as {
-    version: string;
-  };
   for (const { url, headers, body } of platform.outer) {
-    assert.equal(headers["user-agent"], `dualeai-js/${version}`, url);
+    assert.equal(headers["user-agent"], AGENT, url);
     assert.equal(headers["authorization"], url === EXCHANGE ? `Bearer ${platform.token}` : undefined);
     const seen = Buffer.from(body).toString("latin1");
     for (const secret of ["a secret plan", "/tasks", platform.token]) assert.ok(!seen.includes(secret), url);
@@ -119,7 +132,7 @@ test("the first call asks for the credential and the key at the same time", asyn
   const toPlatform = globalThis.fetch;
   // Neither gets its answer before the other has left.
   globalThis.fetch = async (input, init) => {
-    arrived.add(new URL(input instanceof Request ? input.url : input).pathname);
+    arrived.add(hrefOf(input));
     if (arrived.size === 2) both.resolve(undefined);
     await both.promise;
     return toPlatform(input, init);
@@ -145,7 +158,11 @@ test("twenty calls after a revocation, or after a new key of the service, all su
 });
 
 test("a request that cannot be opened twice is an error that a later try can repair", async () => {
-  platform.intercept(({ method, url }) => (method === "POST" && url === BRIDGE ? { status: 400 } : undefined));
+  // The platform forgets each credential before the request that uses it.
+  platform.intercept(({ method, url }) => {
+    if (method === "POST" && url === BRIDGE) platform.revoke();
+    return undefined;
+  });
   const error = await failureOf(send(transport, TASKS));
   assert.ok(error instanceof DualeAIConnectionError);
   assert.equal(error.retryable, true);
@@ -194,35 +211,38 @@ test("a service token revoked while it is used ends its calls with the words of 
   assert.deepEqual([error.code, error.retryable], ["AUTHENTICATION_FAILED", false]);
 });
 
-test("a wrong clock is named, and nothing is sent again", async () => {
-  // The encryption accepts a clock from 30 s ahead of the platform to 330 s behind it. The platform gives its time in
-  // whole seconds.
+test("a wrong clock is named, and nothing is sent again", async (t) => {
+  stopClock(t);
+  await using sdk = quickSdk(platform, {});
+  const task = sdk.openTask("order-1042");
+  // The encryption accepts a clock from 30 s ahead of the platform to less than 330 s behind it ("Check the time" in
+  // PROTOCOL.md of hpke-http).
   for (const [aheadMs, words] of [
-    [60_000, /clock .* 6[01] s ahead/],
-    [-400_000, /clock .* (?:399|400) s behind/],
+    [31_000, /clock .* 31 s ahead/],
+    [-330_000, /clock .* 330 s behind/],
     // The credential itself looks ended.
-    [9 * 3_600_000, /clock .* s ahead/],
+    [9 * 3_600_000, /clock .* 32400 s ahead/],
   ] as const) {
     platform.clockSkew(aheadMs);
-    const before = sent();
-    const error = await failureOf(send(transport, TASKS));
-    assert.match(error.message, words);
-    assert.equal(error.retryable, false);
-    assert.equal(sent().requests, before.requests + 1);
+    for (const work of [() => task.stop("No longer needed"), () => task.result()]) {
+      const before = sent();
+      const error = await failureOf(work());
+      assert.match(error.message, words);
+      assert.equal(error.retryable, false);
+      assert.equal(sent().requests, before.requests + 1);
+    }
     assert.equal(sent().exchanges, 1);
   }
-  platform.clockSkew(-200_000);
-  assert.equal((await send(transport, "/v1/hpke/none")).status, 404);
+  for (const aheadMs of [30_000, -329_000]) {
+    platform.clockSkew(aheadMs);
+    assert.equal((await send(transport, "/v1/hpke/none")).status, 404);
+  }
 });
 
 test("the time of Duale AI is known on a machine whose clock is wrong", async (t) => {
   // The platform tells whole seconds: the end of one shows what they cost.
-  const at = Math.ceil(Date.now() / 1_000) * 1_000 - 1;
-  const clock = Date.now;
-  Date.now = () => at;
-  t.after(() => {
-    Date.now = clock;
-  });
+  stopClock(t)(999);
+  const at = Date.now();
   assert.equal(transport.now(), at);
   for (const [aheadMs, shownMs] of [
     [20_000, 20_999],
@@ -235,13 +255,89 @@ test("the time of Duale AI is known on a machine whose clock is wrong", async (t
   }
 });
 
-test("a request that arrived twice is an error that a later try can repair, and blames no clock", async () => {
-  platform.intercept(({ method, url }) =>
-    method === "POST" && url === BRIDGE ? { status: 409, body: "protected request replay rejected" } : undefined,
-  );
-  const error = await failureOf(send(transport, TASKS));
-  assert.equal(error.retryable, true);
-  assert.doesNotMatch(error.message, /clock/);
+test("an answer that gives no time leaves the known one", async (t) => {
+  stopClock(t);
+  platform.clockSkew(20_000);
+  assert.equal((await send(transport, "/v1/hpke/none")).status, 404);
+  const known = transport.now();
+  assert.equal(Date.now() - known, 20_000);
+  const toPlatform = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const body = await new Response(init?.body).arrayBuffer();
+    await toPlatform(input, { ...init, body });
+    return toPlatform(input, { ...init, body });
+  };
+  const twice = await send(transport, "/v1/hpke/none");
+  assert.deepEqual([twice.status, twice.headers.get("date")], [409, null]);
+  assert.equal(transport.now(), known);
+  // The answer of a proxy tells its own time.
+  platform.intercept(() => ({ status: 502 }));
+  await failureOf(send(transport, "/v1/hpke/none"));
+  assert.equal(transport.now(), known);
+});
+
+test("a request that arrives too late is sent again, and no clock is blamed", async (t) => {
+  const json = { task_id: "order-1042", accepted_at: "2026-12-27T10:00:00Z" };
+  platform.on("http-bridge", "POST", `${TASKS}/order-1042/stop`, () => ({ status: 202, json }));
+  const lines: string[] = [];
+  const logger = { ...quiet, info: (line: string) => void lines.push(line) };
+  await using sdk = quickSdk(platform, {}, logger);
+  const move = stopClock(t);
+  // None of these clocks is refused by itself.
+  for (const aheadMs of [0, 29_000, -329_000]) {
+    platform.clockSkew(aheadMs);
+    // The machine sleeps once it has written the first request.
+    let sleepMs = 400_000;
+    platform.intercept(({ method, url }) => {
+      if (method === "POST" && url === BRIDGE) {
+        move(sleepMs);
+        sleepMs = 0;
+      }
+      return undefined;
+    });
+    const before = sent().requests;
+    await sdk.openTask("order-1042").stop("No longer needed");
+    assert.equal(sent().requests, before + 2);
+    assert.deepEqual(lines.splice(0), ["An encrypted request arrived too late at Duale AI. The SDK tries again."]);
+  }
+});
+
+test("a request that arrives twice, or cut, is sent again", async () => {
+  const json = { task_id: "order-1042", accepted_at: "2026-12-27T10:00:00Z" };
+  platform.on("http-bridge", "POST", `${TASKS}/order-1042/stop`, () => ({ status: 202, json }));
+  const toPlatform = globalThis.fetch;
+  let times = 0;
+  globalThis.fetch = async (input, init) => {
+    if (init?.method !== "POST" || hrefOf(input) !== BRIDGE) return toPlatform(input, init);
+    times += 1;
+    const body = await new Response(init.body).arrayBuffer();
+    if (times === 1) await toPlatform(input, { ...init, body });
+    return toPlatform(input, { ...init, body: times === 2 ? body.slice(0, -1) : body });
+  };
+  const lines: string[] = [];
+  const logger = { ...quiet, info: (line: string) => void lines.push(line) };
+  await using sdk = quickSdk(platform, {}, logger);
+  await sdk.openTask("order-1042").stop("No longer needed");
+  assert.deepEqual(lines, [
+    "Duale AI received a request twice. The SDK tries again.",
+    "Duale AI could not open an encrypted request. The SDK tries again.",
+  ]);
+  assert.equal(times, 3);
+});
+
+test("a refusal without a word says what its status means", async () => {
+  await using sdk = quickSdk(platform, { attempts: 1 });
+  for (const [status, words, retryable] of [
+    // The request reached another host of Duale AI.
+    [421, /\(HTTP 421\).*"endpoint"/, false],
+    [500, /could not answer\. HTTP 500\./, true],
+    [503, /could not answer\. HTTP 503\./, true],
+  ] as const) {
+    platform.on("http-bridge", "POST", `${TASKS}/order-1042/stop`, () => ({ status }));
+    const error = await failureOf(sdk.openTask("order-1042").stop("No longer needed"));
+    assert.match(error.message, words);
+    assert.equal(error.retryable, retryable);
+  }
 });
 
 test("an answer from outside the encryption becomes an error that says who answered", async () => {
@@ -252,6 +348,7 @@ test("an answer from outside the encryption becomes an error that says who answe
       [429, /too many requests/, true],
       [503, /could not answer \(HTTP 503\)/, true],
       [403, /before Duale AI could read it \(HTTP 403\).*"endpoint"/, false],
+      [400, /before Duale AI could read it \(HTTP 400\)/, false],
       [302, /before Duale AI could read it \(HTTP 302\)/, false],
     ] as const) {
       const fresh = open(platform.tokenOf(`${step}-${status}`));
@@ -268,6 +365,26 @@ test("an answer from outside the encryption becomes an error that says who answe
     }
   }
   assert.ok(!platform.outer.some((one) => one.url === elsewhere), "no redirect is followed");
+});
+
+test("what something on the way gives or changes is not taken for Duale AI's", async () => {
+  const page = { headers: { "content-type": "text/html" }, body: "<p>Sign in to this network</p>" };
+  const compressed = {
+    headers: { "content-type": RESPONSE_MEDIA_TYPE, "content-encoding": "gzip" },
+    body: gzipSync("an encrypted answer"),
+  };
+  for (const [step, answer] of [
+    ["GET", page],
+    ["POST", page],
+    ["POST", compressed],
+  ] as const) {
+    platform.intercept(({ method, url }) =>
+      method === step && url === BRIDGE ? { status: 200, ...answer } : undefined,
+    );
+    const error = await failureOf(send(open(platform.token), TASKS));
+    assert.match(error.message, /did not come from Duale AI.*"endpoint"/);
+    assert.equal(error.retryable, true);
+  }
 });
 
 test("a connection that is lost and one that never opens are errors that a later try can repair", async () => {
@@ -314,7 +431,7 @@ test("a call that is given up throws the reason of its signal, wherever it was",
   await assert.rejects(reader.read(), isReason);
 });
 
-test("a request longer than the encryption accepts is refused before it leaves", async () => {
+test("a request longer than Duale AI opens is refused before it leaves", async () => {
   platform.on("http-bridge", "POST", TASKS, ({ body }) => ({ status: 202, json: String(body).length }));
   const post = (length: number) => send(transport, TASKS, { method: "POST", body: "x".repeat(length) });
   // The two quotes of the JSON text count.
@@ -324,7 +441,7 @@ test("a request longer than the encryption accepts is refused before it leaves",
   const error = await failureOf(post(8 * MEBIBYTE - 1));
   assert.ok(error instanceof BusinessError);
   assert.match(error.message, /8388609 bytes/);
-  assert.deepEqual([error.retryable, platform.outer.length], [false, before]);
+  assert.deepEqual([error.code, error.retryable, platform.outer.length], ["REQUEST_BODY_TOO_LARGE", false, before]);
 });
 
 test("a request that a service finds too large gets an error that names the size, and what to send instead", async () => {
@@ -372,7 +489,7 @@ test("no failure and no line of the log shows the token or the content of a requ
   await fail(platform.token);
   platform.clockSkew(60_000);
   await fail(platform.token);
-  for (const status of [400, 403, 429, 503]) {
+  for (const status of [400, 403, 422, 429, 503]) {
     platform.intercept(() => ({ status, body: `Bearer ${platform.token}` }));
     await fail(platform.tokenOf(`f${status}`));
   }
@@ -390,6 +507,24 @@ test("two tokens in one process never act for each other", async () => {
   for (const { path, identity } of platform.received)
     assert.equal(identity, `service_account:${path.slice("/v1/hpke/".length)}`);
   assert.equal(sent().exchanges, 2);
+});
+
+test("closing the SDK ends the request of a key that still runs", async () => {
+  platform.intercept(({ method, url }) =>
+    method === "GET" && url === BRIDGE ? new Promise(() => undefined) : undefined,
+  );
+  const asked = Promise.withResolvers<AbortSignal>();
+  const toPlatform = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    if (hrefOf(input) === BRIDGE && init?.signal) asked.resolve(init.signal);
+    return toPlatform(input, init);
+  };
+  const sdk = quickSdk(platform, {});
+  const call = failureOf(sdk.openTask("order-1042").stop("No longer needed"));
+  const signal = await asked.promise;
+  await sdk.close();
+  assert.equal(signal.aborted, true);
+  assert.match((await call).message, /The SDK was closed/);
 });
 
 test("on Workers, no call waits for the connection of another one", async (t) => {

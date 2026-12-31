@@ -14,6 +14,7 @@ import { bridgeBridgeSSEEventSchema } from "../models/bridge.zod.js";
 import type { ProblemDetails as ProblemDetailsWire } from "../models/problem-details.types.js";
 import { problemDetailsSchema } from "../models/problem-details.zod.js";
 import { readWire, unreadable } from "../wire.js";
+import { encryptionRefusal } from "./http-transport.js";
 import { lost, SEND_LESS, tasksPath } from "./transport.js";
 import type { OutgoingRequest, Service, Target } from "./transport.js";
 
@@ -55,11 +56,9 @@ export function call<T>(
     once.within(context.timing.callMs);
     const response = await context.transport.send(service, request, once.signal);
     const text = await response.text().catch(connectionLost);
-    if (!response.ok) {
-      // The files of a Task go to the folder of its Agent.
-      const namesAgent = service === "http-bridge" || settings.taskId !== null;
-      throw (namesAgent ? agentError : answerError)(response.status, problemOf(text));
-    }
+    // The files of a Task go to the folder of its Agent.
+    const namesAgent = service === "http-bridge" || settings.taskId !== null;
+    if (!response.ok) throw refusal(response, text, namesAgent);
     // The caller that gives no `read` asks for no value.
     return settings.read === null ? (undefined as T) : settings.read(parseJson(text, "it"));
   });
@@ -149,30 +148,36 @@ export function followTask(
       (target) => ({ method: "GET", path: `${tasksPath(target)}/${waiter.taskId}`, lastEventId }),
       once.signal,
     );
-    if (!response.ok) throw agentError(response.status, problemOf(await response.text().catch(connectionLost)));
+    if (!response.ok) throw refusal(response, await response.text().catch(connectionLost), true);
     if (response.body === null) return connectionLost(undefined);
     // Not `for await`: Safari cannot read a stream that way.
-    const blocks = response.body.getReader();
+    const parts = response.body.getReader();
+    const decoder = new TextDecoder();
+    // A long event comes in several parts, which can cut a character.
+    let rest = "";
     for (;;) {
-      const { done, value } = await blocks.read().catch(connectionLost);
+      const { done, value } = await parts.read().catch(connectionLost);
       if (done) return connectionLost(undefined);
       once.within(silenceMs);
-      const block = new TextDecoder().decode(value);
-      // This one opens the stream. Any other, an event or a sign of life, says that the connection works.
-      if (!block.startsWith("retry:")) once.progress();
-      lastEventId = fieldOf(block, "id") ?? lastEventId;
-      const type = fieldOf(block, "event") ?? "";
-      const schema = EVENTS.find((one) => one.shape.type.value === type);
-      // A sign of life, or an event of a later version.
-      if (schema === undefined) continue;
-      const event = readWire<TaskEvent>(schema, parseJson(fieldOf(block, "data") ?? "", type), type);
-      if (isTaskEnd(event)) return event;
-      onEvent(event);
+      const blocks = (rest + decoder.decode(value, { stream: true })).split("\n\n");
+      rest = blocks.pop() ?? "";
+      for (const block of blocks) {
+        // This one opens the stream. Any other, an event or a sign of life, says that the connection works.
+        if (!block.startsWith("retry:")) once.progress();
+        lastEventId = fieldOf(block, "id") ?? lastEventId;
+        const type = fieldOf(block, "event") ?? "";
+        const schema = EVENTS.find((one) => one.shape.type.value === type);
+        // A sign of life, or an event of a later version.
+        if (schema === undefined) continue;
+        const event = readWire<TaskEvent>(schema, parseJson(fieldOf(block, "data") ?? "", type), type);
+        if (isTaskEnd(event)) return event;
+        onEvent(event);
+      }
     }
   });
 }
 
-/** One field of a block of server-sent events. The encryption gives whole blocks, whose lines end with "\n" alone. */
+/** One field of a block of server-sent events. The encryption ends each line with "\n" alone. */
 function fieldOf(block: string, name: "id" | "event" | "data"): string | undefined {
   const line = block.split("\n").find((line) => line.startsWith(`${name}:`));
   return line?.slice(name.length + 1).trim();
@@ -191,6 +196,11 @@ export function taskFailure({ data }: BridgeTaskErrorResponse, taskId: string): 
     traceId: data.trace_id ?? null,
     problemDetails: publicDetails(data),
   });
+}
+
+/** The error of an encrypted answer that is not a success. */
+function refusal(response: Response, text: string, namesAgent: boolean): DualeAIError {
+  return encryptionRefusal(response, text) ?? (namesAgent ? agentError : answerError)(response.status, problemOf(text));
 }
 
 /** What Duale AI says of a refusal. Null when it says nothing, or something that the schema refuses. */

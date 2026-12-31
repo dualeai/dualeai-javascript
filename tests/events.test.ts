@@ -37,6 +37,7 @@ function sdk(answers: ((signal: AbortSignal) => Response | Promise<Response>)[],
     },
     put: tooManyCalls,
     now: Date.now,
+    close: () => undefined,
   };
   const lines: string[] = [];
   const write = (level: string) => () => void lines.push(level);
@@ -51,7 +52,7 @@ function sdk(answers: ((signal: AbortSignal) => Response | Promise<Response>)[],
     },
   };
 }
-const json = (status: number, body: unknown) => () => new Response(JSON.stringify(body), { status });
+const json = (status: number, body: unknown) => () => Response.json(body, { status });
 const text = (status: number, body: string | null) => () => new Response(body, { status });
 const unreachable = (): never => {
   throw new DualeAIConnectionError("Duale AI cannot be reached.", { retryable: true });
@@ -65,6 +66,7 @@ const noAnswer = (pass: (ms: number) => void, limitMs: number) => (signal: Abort
   return assert.fail("the SDK still waits");
 };
 
+const WRONG_DATE = '{"type":"https://iana.org/assignments/http-problem-types#date"}';
 const problem = (status: number, code: string, more: object = {}) =>
   json(status, { ...problemDetails(status, code, "What happened."), ...more });
 
@@ -209,6 +211,8 @@ describe("call", () => {
     const cases = [
       [problem(401, "AUTHENTICATION_FAILED"), DualeAIAuthError, "AUTHENTICATION_FAILED", false],
       [problem(403, "AUTHORIZATION_FAILED"), DualeAIAuthError, "AUTHORIZATION_FAILED", false],
+      // It quotes the refusal of a wrong clock.
+      [problem(400, "BAD_REQUEST", { detail: WRONG_DATE }), BusinessError, "BAD_REQUEST", false],
       [problem(404, "NOT_FOUND"), BusinessError, "NOT_FOUND", false],
       [text(415, "unsupported"), BusinessError, null, false],
       [problem(500, "INTERNAL_ERROR", { retryable: false }), DualeAIConnectionError, "INTERNAL_ERROR", false],
@@ -460,6 +464,27 @@ describe("the events of a Task", () => {
       platform.received.map(({ headers }) => headers["last-event-id"]),
       [undefined, "7:1", "8:1", "8:1"],
     );
+  });
+
+  it("are the same wherever the connection cuts them, however slowly a long one comes", async () => {
+    const accented: TaskEvent = { type: "content.delta", delta: "été 🚚", generation: 1, sequence: 0 };
+    const text = ["retry: 3000\n\n", block("7:1", accented), heartbeat, block("9:1", last)].join("");
+    const bytes = new TextEncoder().encode(text);
+    await onClock(async (_, pass) => {
+      for (const size of [1, 2, 3, bytes.length]) {
+        let at = 0;
+        const slow = (signal: AbortSignal) => {
+          const pull = (stream: ReadableStreamDefaultController<Uint8Array>) => {
+            pass(timing.silenceMs * 0.6);
+            signal.throwIfAborted();
+            if (at < bytes.length) stream.enqueue(bytes.slice(at, (at += size)));
+            else stream.close();
+          };
+          return new Response(new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 }));
+        };
+        assert.deepEqual(await read(sdk([slow]).context), [accented, last]);
+      }
+    });
   });
 
   it("skip an event that this version does not know, and keep its number", async () => {

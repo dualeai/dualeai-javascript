@@ -199,6 +199,10 @@ class MockTransport implements Transport {
 
   readonly now = Date.now;
 
+  close(): void {
+    // Nothing is open.
+  }
+
   #bridge(signal: AbortSignal, steps: string[], body: unknown): Response {
     if (steps[0] === "agent") {
       this.#tools = (body as AgentRegistrationMessage).tools.map(({ tool }) => tool.name);

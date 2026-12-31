@@ -1,11 +1,19 @@
 // A platform on this computer: it issues credentials and opens each encrypted request as Duale AI does.
 import { createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
-import { initialize, ProtocolError, REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE, Server } from "@dualeai/hpke-http/browser";
+import {
+  type Admitted,
+  HpkeError,
+  initialize,
+  REQUEST_MEDIA_TYPE,
+  RefusalError,
+  RESPONSE_MEDIA_TYPE,
+  Server,
+  StartReader,
+} from "@dualeai/hpke-http/node";
 import type { Service } from "../../dist/events/transport.js";
 import { platformTokenPlatformTokenIssueRequestSchema } from "../../dist/models/platform-token.zod.js";
 import { KEYS, type SignedKey } from "./keys.ts";
@@ -17,6 +25,7 @@ export interface Received {
   readonly method: string;
   /** With its query. */
   readonly path: string;
+  /** Without the time of the caller, which the encryption adds. */
   readonly headers: Readonly<Record<string, string>>;
   /** Read from JSON. Undefined when the request has no body. */
   readonly body: unknown;
@@ -93,22 +102,9 @@ export function shippedRootsModule(roots: string): string {
 /** The module of the root of the platform. */
 export const SHIPPED_ROOT_MODULE = shippedRootsModule(readFileSync(ROOT, "utf8"));
 
-/** The SDK started the encryption with its own copy. This shares it, or starts it when the SDK runs in another process. */
-async function startEncryption(): Promise<void> {
-  await initialize(await readFile(new URL("../../dist/hpke.wasm", import.meta.url)));
-}
-
-/** What a key GET of a service that holds `key` answers, as the encryption library serves it. */
-export async function recordOf({ privateKey, keyRecord }: SignedKey): Promise<Uint8Array> {
-  await startEncryption();
-  const server = new Server(privateKey, keyRecord);
-  try {
-    const record = server.keyRecord;
-    if (record === undefined) throw new Error("a key without a signed record");
-    return record;
-  } finally {
-    server.close();
-  }
+/** What a key GET answers: the bytes in the PEM text of a record. */
+export function recordOf(keyRecord: string): Uint8Array {
+  return Buffer.from(keyRecord.replace(/-----.*-----/g, ""), "base64");
 }
 
 /** An address where nobody listens. */
@@ -147,13 +143,13 @@ export async function startPlatform(): Promise<Platform> {
   // The SDK keeps the credential of a token for the whole process: a new platform needs a new token.
   const tokenPrefix = `dualeai_${randomBytes(8).toString("hex")}_`;
   const credentials = new Map<string, { psk: string; identity: string }>();
+  const opened = new Set<string>();
   const failures: unknown[] = [];
-  let keys = new Map<Service, SignedKey>([
-    ["http-bridge", KEYS[0]],
-    ["libraries", KEYS[1]],
-  ]);
+  let keys: Record<Service, SignedKey> = { "http-bridge": KEYS[0], libraries: KEYS[1] };
   let skewMs = 0;
   let interceptor: Interceptor = () => undefined;
+
+  const date = (): string => new Date(Date.now() - skewMs).toUTCString();
 
   /** The encryption reads the clock of the computer: `work` sees the one of the platform. */
   function onPlatformTime<T>(work: () => T): T {
@@ -216,45 +212,56 @@ export async function startPlatform(): Promise<Platform> {
     };
   }
 
-  function keyRecord(service: Service): Promise<Uint8Array> {
-    const key = keys.get(service);
-    if (key === undefined) throw new Error(`no key for ${service}`);
-    return recordOf(key);
-  }
-
   async function protectedRequest(service: Service, envelope: Uint8Array, response: ServerResponse): Promise<void> {
-    await startEncryption();
-    const refuse = (status: number, text: string): void => {
-      response.writeHead(status, { "content-type": "text/plain" }).end(text);
+    const send = (part: Uint8Array): void => {
+      response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE }).end(part);
     };
-    const key = keys.get(service);
-    if (key === undefined) throw new Error(`no key for ${service}`);
-    const server = new Server(key.privateKey, key.keyRecord, { maxRequestBytes: 8 * 1024 * 1024 });
-    let opened;
-    let identity;
+    await initialize();
+    const { privateKey, keyRecord } = keys[service];
+    const server = new Server(privateKey, keyRecord, { maxRequestBytes: 8 * 1024 * 1024 });
+    let admitted: Admitted;
+    let identity: string;
+    let rest: Uint8Array;
     try {
-      const parsed = server.preparse(envelope);
-      const credential = credentials.get(Buffer.from(parsed.pskId).toString("hex"));
-      if (credential === undefined) {
-        refuse(400, "invalid protected request");
-        return;
-      }
-      identity = credential.identity;
-      const authenticated = onPlatformTime(() => parsed.authenticate(encoder.encode(credential.psk)));
-      opened = onPlatformTime(() => authenticated.admit({ accepted: true }));
+      const reader = new StartReader();
+      const found = reader.feed(envelope);
+      const start = found?.start ?? reader.finish();
+      rest = found?.rest ?? new Uint8Array(0);
+      const credential = credentials.get(Buffer.from(start.pskId).toString("hex"));
+      const psk = credential && encoder.encode(credential.psk);
+      const authenticated = onPlatformTime(() => server.authenticate(start, psk));
+      // A request without a credential does not come this far.
+      identity = credential?.identity ?? "";
+      const id = Buffer.from(authenticated.replayId).toString("hex");
+      const accepted = !opened.has(id);
+      opened.add(id);
+      admitted = authenticated.admit({ accepted });
     } catch (error) {
-      if (!(error instanceof ProtocolError)) throw error;
-      if (error.code === "invalid_request_time") refuse(409, "protected request time rejected");
-      else refuse(400, "invalid protected request");
+      if (!(error instanceof RefusalError)) throw error;
+      if (error.reply === undefined) response.writeHead(error.status).end();
+      else send(error.reply);
+      return;
+    } finally {
+      server.close();
+    }
+    const { head, reader, right } = admitted;
+    const { method, path, headers } = head;
+    let body: Uint8Array;
+    try {
+      body = reader.readToEnd(rest);
+    } catch (error) {
+      if (!(error instanceof HpkeError)) throw error;
+      send(right.protect(400));
       return;
     }
-    const { method, path, headers, body } = opened.request;
     const text = Buffer.from(body).toString();
     const request: Received = {
       service,
       method,
       path,
-      headers: Object.fromEntries(headers.map(({ name, value }) => [name, value])),
+      headers: Object.fromEntries(
+        headers.filter(({ name }) => name !== "date").map(({ name, value }) => [name, value]),
+      ),
       body: text === "" ? undefined : (JSON.parse(text) as unknown),
       identity,
     };
@@ -272,7 +279,10 @@ export async function startPlatform(): Promise<Platform> {
     if ("cut" in answer) {
       response.socket?.destroy();
     } else if ("events" in answer) {
-      const stream = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
+      const { first, writer } = right.begin(200, [
+        { name: "date", value: date() },
+        { name: "content-type", value: "text/event-stream" },
+      ]);
       const events =
         Symbol.asyncIterator in answer.events
           ? answer.events[Symbol.asyncIterator]()
@@ -281,30 +291,28 @@ export async function startPlatform(): Promise<Platform> {
         // An iterable that waits for ever answers `return()` never.
         void events.return?.();
       });
-      response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE, "cache-control": "no-store, no-transform" });
-      response.write(stream.start);
+      response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE });
+      response.write(first);
       try {
         for (let event = await events.next(); event.done !== true; event = await events.next()) {
           if (response.destroyed) return;
-          response.write(stream.sealSseBlock(encoder.encode(event.value)));
+          response.write(writer.sealEvent(encoder.encode(event.value)));
         }
       } catch {
         response.destroy();
         return;
       }
-      response.write(stream.finish());
+      response.write(writer.finish());
       response.end();
     } else {
       const fields = {
+        date: date(),
         ...(answer.json === undefined ? {} : { "content-type": "application/json" }),
         ...answer.headers,
       };
-      const envelopeOut = opened.protectResponse({
-        status: answer.status,
-        headers: Object.entries(fields).map(([name, value]) => ({ name, value })),
-        body: encoder.encode(answer.json === undefined ? "" : JSON.stringify(answer.json)),
-      });
-      response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE }).end(envelopeOut);
+      const listed = Object.entries(fields).map(([name, value]) => ({ name, value }));
+      const content = encoder.encode(answer.json === undefined ? "" : JSON.stringify(answer.json));
+      send(right.protect(answer.status, listed, content));
     }
   }
 
@@ -317,7 +325,8 @@ export async function startPlatform(): Promise<Platform> {
       body: await readAll(message),
     };
     outer.push(request);
-    response.setHeader("date", new Date(Date.now() - skewMs).toUTCString());
+    // Anybody on the way can write this one: the SDK must read only the time inside the encryption.
+    response.setHeader("date", "Mon, 01 Jan 2001 00:00:00 GMT");
     const send = (answer: OuterAnswer): void => {
       if ("cut" in answer) response.socket?.destroy();
       else response.writeHead(answer.status, answer.headers).end(answer.body);
@@ -334,7 +343,8 @@ export async function startPlatform(): Promise<Platform> {
     } else if (pathname === "/profile/v1/raw/platform-token" && request.method === "POST") {
       send(exchange(request));
     } else if (service !== undefined && request.method === "GET") {
-      send({ status: 200, headers: { "content-type": "application/octet-stream" }, body: await keyRecord(service) });
+      const body = recordOf(keys[service].keyRecord);
+      send({ status: 200, headers: { "content-type": "application/octet-stream" }, body });
     } else if (service !== undefined && request.headers["content-type"] === REQUEST_MEDIA_TYPE) {
       await protectedRequest(service, request.body, response);
     } else {
@@ -382,7 +392,7 @@ export async function startPlatform(): Promise<Platform> {
       credentials.clear();
     },
     rotateKey() {
-      keys = new Map(SERVICES.map((service) => [service, keys.get(service) === KEYS[0] ? KEYS[1] : KEYS[0]]));
+      keys = { "http-bridge": keys.libraries, libraries: keys["http-bridge"] };
     },
     clockSkew(ms) {
       skewMs = ms;

@@ -7,14 +7,13 @@ import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { block, completed } from "../tests/support/live-task.ts";
 import { SHIPPED_ROOT_MODULE, startPlatform } from "../tests/support/platform.ts";
 
 const platform = await startPlatform();
 platform.on("http-bridge", "POST", /\/agents\/stock-desk\/tasks$/, () => ({ status: 202 }));
-const result = { completion: null, validated_data: { units: 3 } };
-const event = JSON.stringify({ type: "task.completed", timestamp: "2026-12-27T12:00:00Z", result });
 platform.on("http-bridge", "GET", /\/agents\/stock-desk\/tasks\//, () => ({
-  events: [`id: 1\nevent: task.completed\ndata: ${event}\n\n`],
+  events: [block(completed(null, { units: 3 }), 0)],
 }));
 
 let seen;

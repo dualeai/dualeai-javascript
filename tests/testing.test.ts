@@ -61,7 +61,7 @@ describe("one scenario", () => {
   it("runs through the encrypted connection, on a machine whose clock is more ahead than the call lasts", async () => {
     const platform = await startPlatform();
     try {
-      // Duale AI opens a request that comes from at most 30 seconds ahead.
+      // Duale AI accepts a clock that is at most 30 seconds ahead.
       platform.clockSkew(20_000);
       const time = (ms: number) => new Date(Date.now() - 20_000 + ms).toISOString();
       const event = (id: number, type: string, data: object) =>

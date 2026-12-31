@@ -1,7 +1,7 @@
-// Builds dist/: the compiled source, the version of package.json, the WebAssembly that encrypts each request, and the
-// roots that the SDK trusts by default.
+// Builds dist/: the compiled source, the version of package.json, the library that encrypts each request, and the roots
+// that the SDK trusts by default.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 rmSync("dist", { recursive: true, force: true });
 execFileSync("npx", ["tsc"], { stdio: "inherit" });
@@ -9,19 +9,30 @@ execFileSync("npx", ["tsc"], { stdio: "inherit" });
 const { version } = JSON.parse(readFileSync("package.json", "utf8"));
 writeFileSync("dist/version.js", `export const VERSION = ${JSON.stringify(version)};\n`);
 
-// The file travels inside JavaScript, so that a bundle of one file still finds it. Workers do not compile
+// The browser form of the library runs in every runtime. The SDK ships a copy of it, and not a dependency: the library
+// does not export its WebAssembly, which Workers must import, and its JavaScript refuses the WebAssembly of any other
+// version. An install then takes no native add-on. The cost: a repair of the library reaches a customer only with a new
+// version of the SDK. The folders stay as the library has them, because its files name each other.
+// TODO: the locked library sends no request body on Bun, Deno and Workers. Lock a version that does before a release.
+// TODO: the SDK carries parts of the library that it never runs: its server and its sockets. Leaving them out needs a
+// change in the library.
+// TODO: the SBOM of a release leaves this library out, because its step in .github/workflows/release.yml deletes the
+// development dependencies. Move the library to "dependencies" there first.
+const library = "node_modules/@dualeai/hpke-http";
+for (const folder of ["dist", "_wasm"]) {
+  cpSync(`${library}/${folder}`, `dist/hpke-http/${folder}`, {
+    recursive: true,
+    filter: (file) => !file.endsWith(".d.ts") && !file.endsWith("/node.js"),
+  });
+}
+
+// The WebAssembly travels inside JavaScript too, so that a bundle of one file still finds it. Workers do not compile
 // WebAssembly while they run: there it must arrive as an import, which the tool that deploys compiles.
-// TODO: dist/ holds the WebAssembly of the @dualeai/hpke-http that built it, and hpke-http's JavaScript refuses that of
-// any other version: an install that resolves another 5.x fails at initialize(). Needs hpke-http to export its
-// WebAssembly, so that the SDK takes the one of the installed version.
-// TODO: the SDK carries parts of hpke-http that it never runs: the server code in its WebAssembly, and the native
-// add-ons that npm installs. Both need a change in hpke-http.
-const wasm = "node_modules/@dualeai/hpke-http/_wasm/browser/hpke_http_wasm_bg.wasm";
-copyFileSync(wasm, "dist/hpke.wasm");
-writeFileSync("dist/wasm-workerd.js", 'import wasm from "./hpke.wasm";\nexport default wasm;\n');
+const wasm = "hpke-http/_wasm/browser/hpke_http_wasm_bg.wasm";
+writeFileSync("dist/wasm-workerd.js", `import wasm from "./${wasm}";\nexport default wasm;\n`);
 writeFileSync(
   "dist/wasm-inline.js",
-  `const text = atob("${readFileSync(wasm).toString("base64")}");\n` +
+  `const text = atob("${readFileSync(`dist/${wasm}`).toString("base64")}");\n` +
     "const wasm = new Uint8Array(text.length);\n" +
     "for (let i = 0; i < text.length; i += 1) wasm[i] = text.charCodeAt(i);\n" +
     "export default wasm;\n",

@@ -1,6 +1,6 @@
 // The roots that the SDK trusts: it uses the key of a service only when one of them signed it. By default, those of
 // Duale AI that this version ships; otherwise those of a file, for an installation of Duale AI that runs elsewhere.
-import { initialize, ProtocolError, ServerKey, type FetchTransportError } from "@dualeai/hpke-http/browser";
+import { HpkeError, initialize, ServerKey } from "#hpke-http";
 import SHIPPED_ROOTS from "#shipped-roots";
 import wasm from "#wasm";
 import { ConfigurationError, DualeAIConnectionError, type DualeAIError } from "./exceptions.js";
@@ -78,14 +78,14 @@ function encryptionRefuses(text: string): boolean {
   try {
     ServerKey.fromRecord(new Uint8Array(0), [text]);
   } catch (error) {
-    return error instanceof ProtocolError && error.code === "invalid_configuration";
+    return error instanceof HpkeError && error.code === "invalid_configuration";
   }
   return false;
 }
 
-/** The error of a key that the SDK refuses, before the request is sent. */
+/** The error of a key that the SDK refuses, before the request is sent. `cause` is the one of the encryption. */
 export function keyRefusal(
-  cause: FetchTransportError,
+  cause: Error & { readonly code: string },
   endpoint: string,
   roots: TrustedRoots,
 ): DualeAIError | undefined {

@@ -9,13 +9,13 @@ import { pathToFileURL } from "node:url";
 import { inspect, promisify } from "node:util";
 import { ConfigurationError, createSdk, DualeAIConnectionError } from "dualeai";
 import type { SDKOptions } from "dualeai";
-import { EXPIRED, KEYS, type SignedKey } from "./support/keys.ts";
+import { EXPIRED, KEYS } from "./support/keys.ts";
 import { recordOf, shippedRootsModule, startPlatform, type Platform } from "./support/platform.ts";
 import { quickSdk, quiet } from "./support/shared.ts";
 
 /** As `python -m hpke_http.keys show` prints the root of the platform, and the root that signed `EXPIRED`. */
-const PLATFORM_ROOT = "sha256:951dec50a44a9a21bf45e12e1bf0e606683e1621a681a9e1def1944c24d77ce2";
-const EXPIRED_ROOT = "sha256:7d6153a689cd1ef5351dda2fdc9e12721ddeca4b74cb8507b5f04122d056ce0f";
+const PLATFORM_ROOT = "sha256:827258732912dec30748659d4494e2845f68dcf7dc468b641c4db40962f46c0c";
+const EXPIRED_ROOT = "sha256:bd43bafa82690ec31fa731b6488e9b9cd2a56376cfc86304e787618941971569";
 
 let platform: Platform;
 let folder: string;
@@ -44,11 +44,10 @@ async function firstCall(options: SDKOptions): Promise<unknown> {
   );
   return error;
 }
-/** Each key GET of the platform answers the record of `key`, or these bytes. */
-function serveKey(key: SignedKey | Uint8Array): void {
-  platform.intercept(async ({ method, url }) => {
+/** Each key GET of the platform answers `body`. */
+function serveKey(body: Uint8Array): void {
+  platform.intercept(({ method, url }) => {
     if (method !== "GET" || !url.endsWith("/v1/hpke")) return undefined;
-    const body = key instanceof Uint8Array ? key : await recordOf(key);
     return { status: 200, headers: { "content-type": "application/octet-stream" }, body };
   });
 }
@@ -274,7 +273,7 @@ test("a key past its end date fails a try by the clock of this machine, and the 
   const root = await readFile(platform.trustedRootsFile, "utf8");
   const trustedRootsFile = await file("both.pem", EXPIRED.root + root);
   await using sdk = quickSdk({ token: platform.token, endpoint: platform.endpoint, trustedRootsFile }, { attempts: 1 });
-  serveKey(EXPIRED);
+  serveKey(recordOf(EXPIRED.keyRecord));
   const error: unknown = await sdk.libraries.list().then(
     () => undefined,
     (refusal: unknown) => refusal,
@@ -292,8 +291,8 @@ test("a key past its end date fails a try by the clock of this machine, and the 
 });
 
 test("a key in a form that this version cannot read, such as the one of an older service, ends the call", async () => {
-  // The record of the protocol before: version 2, a key ID of two bytes, an X25519 key, and a lease of 887 seconds.
-  serveKey(new Uint8Array([...Buffer.from("HHKD"), 2, 2, 1, 2, ...new Uint8Array(32), 0, 0, 3, 119]));
+  // The start of a record of an earlier version: its number, 3, comes before all that changed since.
+  serveKey(new Uint8Array([...Buffer.from("HHKD"), 3]));
   const error = await firstCall({ trustedRootsFile: platform.trustedRootsFile });
   assert.ok(error instanceof ConfigurationError);
   assert.equal(error.retryable, false);
