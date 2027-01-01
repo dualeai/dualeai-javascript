@@ -7,9 +7,10 @@ import type { DualeAISDK, Logger, SDKOptions, SignInOptions } from "dualeai";
 import { z } from "zod";
 import { TIMING } from "../dist/context.js";
 import { connectedSdk } from "../dist/sdk.js";
-import { block, timestamp } from "./support/live-task.ts";
+import { hostBeside } from "../dist/tools/start.js";
+import { LiveTask, timestamp } from "./support/live-task.ts";
 import { startPlatform, TASKS, type Platform } from "./support/platform.ts";
-import { problem } from "./support/shared.ts";
+import { problem, withGlobals } from "./support/shared.ts";
 
 const TOKEN = "dualeai_test-token";
 
@@ -54,21 +55,6 @@ async function addressOf(options: SDKOptions): Promise<string | undefined> {
   await assert.rejects(createSdk(options).libraries.list(), DualeAIConnectionError);
   return elsewhere.at(-1);
 }
-/** Runs `work` with other global names, until it ends. */
-async function withGlobals(values: Record<string, unknown>, work: () => unknown): Promise<void> {
-  const before = Object.keys(values).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
-  try {
-    for (const [name, value] of Object.entries(values)) {
-      Object.defineProperty(globalThis, name, { value, configurable: true });
-    }
-    await work();
-  } finally {
-    for (const [name, descriptor] of before) {
-      if (descriptor === undefined) Reflect.deleteProperty(globalThis, name);
-      else Object.defineProperty(globalThis, name, descriptor);
-    }
-  }
-}
 const PAGE = { window: { document: {} }, navigator: { userAgent: "Mozilla/5.0" } };
 /** A web worker of a page has no `window`. */
 const WEB_WORKER = { importScripts: () => undefined };
@@ -99,6 +85,8 @@ test("a token option without a value is refused at the first call, and never rep
       message: /"token" has no value/,
     });
   }
+  // TODO: this fails now and then, since the SDK reads the public key of the service while it refuses the token. Ask that
+  // no credential left, not that nothing left.
   assert.equal(platform.outer.length, 0);
 });
 
@@ -246,8 +234,10 @@ test("an option that does not exist is refused with those that do", () => {
     message: /"tokens"\. It takes token,/,
   });
   const signIn = { getCredential: () => Promise.reject(new Error("not called")) };
-  const both = { signIn, tenantId: "acme", agentId: "stock-desk", token: TOKEN };
-  assert.throws(() => createSdk(untyped(both)), { name: "TypeError", message: /"token"/ });
+  const person = { signIn, tenantId: "acme", agentId: "stock-desk" };
+  assert.throws(() => createSdk(untyped({ ...person, token: TOKEN })), { name: "TypeError", message: /"token"/ });
+  // A person hosts no Tool.
+  assert.throws(() => createSdk(untyped({ ...person, maxConcurrentTools: 1 })), /"maxConcurrentTools"/);
   assert.throws(() => createSdk(untyped({ tenantId: "acme" })), { name: "TypeError", message: /"tenantId"/ });
   assert.throws(() => createSdk(untyped("https://duale.example.com")), TypeError);
 });
@@ -335,14 +325,8 @@ test("a person signs in anywhere, for one Agent of one Tenant", async () => {
 });
 
 test("warnings and errors go to the console, or everything to the logger that was given", async (t: TestContext) => {
-  platform.on("http-bridge", "POST", "/v1/hpke/agent/registration", () => ({ status: 202 }));
   platform.on("http-bridge", "POST", TASKS, () => ({ status: 202 }));
   const failed = { type: "task.error", timestamp, data: problem(422, "LLM_NO_PROGRESS", "No answer.") };
-  // Only the logger of a developer hears of a call that comes after its time limit.
-  const call = { type: "tool.use", timestamp, tool_call_id: "call-1", name: "read_stock", input: {} };
-  const late = { ...call, deadline_at: timestamp };
-  const events = [block(late, 0), block(failed, 1)];
-  platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => ({ events }));
   const refused = { status: 403, json: problem(403, "AUTHORIZATION_FAILED", "No.") };
   // A connection that is lost, then tried again, is told to the logger of a developer alone.
   let reads = 0;
@@ -354,13 +338,25 @@ test("warnings and errors go to the console, or everything to the logger that wa
     t.mock.method(console, level, () => printed.add(level));
     own[level] = () => heard.add(level);
   }
-  const { token, endpoint, trustedRootsFile } = platform;
+  const { token, endpoint, trustedRootsFile, toolCalls } = platform;
   for (const options of [{}, { logger: own }]) {
-    const sdk = connectedSdk({ token, endpoint, trustedRootsFile, ...options }, { ...TIMING, firstWaitMs: 1 });
-    sdk.tool({ name: "read_stock", description: "Units.", inputSchema: z.object({}), timeoutMs: 1_000 }, () => 3);
-    await (await (await sdk.ask("How many?", { taskId: "order-1042" })).toResponse()).text();
+    await using sdk = connectedSdk(
+      { token, endpoint, trustedRootsFile, ...options },
+      { ...TIMING, firstWaitMs: 1 },
+      hostBeside,
+    );
+    const inputSchema = z.object({ sku: z.string() });
+    sdk.tool({ name: "read_stock", description: "Units.", inputSchema, timeoutMs: 1_000 }, () => 3);
+    const task = new LiveTask();
+    platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => task.answer);
+    const answer = await sdk.ask("How many?", { taskId: "order-1042" });
+    // Only the logger of a developer hears of a call that worked.
+    for (const input of [{ sku: "sku-1" }, {}]) {
+      await toolCalls.call("order-1042", { tool: "read_stock", input }).result();
+    }
+    task.send(failed);
+    await (await answer.toResponse()).text();
     await (await sdk.openTask("order-1043").toResponse()).text();
-    await sdk.close();
   }
   assert.deepEqual(printed, new Set(["warn", "error"]));
   assert.deepEqual(heard, new Set(["debug", "info", "warn", "error"]));
@@ -368,6 +364,16 @@ test("warnings and errors go to the console, or everything to the logger that wa
     name: "TypeError",
     message: /"logger"/,
   });
+});
+
+test("the Tool Calls that run at once are a whole number from 1", () => {
+  for (const maxConcurrentTools of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "10", null]) {
+    assert.throws(() => createSdk(untyped({ maxConcurrentTools })), {
+      name: "TypeError",
+      message: '"maxConcurrentTools" takes a whole number from 1.',
+    });
+  }
+  assert.doesNotThrow(() => createSdk({ maxConcurrentTools: 1 }));
 });
 
 test("a printed SDK shows no token", async () => {

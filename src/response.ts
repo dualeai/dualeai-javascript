@@ -68,20 +68,25 @@ export async function handOver(
 
   const { context, tools } = shared;
   const attachments = files === undefined ? undefined : await attachFiles(context, taskId, files, signal);
-  await tools.offer(signal).catch((error: unknown) => {
+  const hosted = await tools.host(taskId, signal).catch((error: unknown) => {
     signal?.throwIfAborted();
-    // Several Tasks can wait for this one offer: each caller learns its own Task.
+    // Several calls can wait for the same Tools: each caller learns its own Task.
     throw publicError(error, taskId);
   });
   // Written again, since the default deadline is counted from here: sending the files can take minutes.
   const body = request(attachments);
-  // The Task ID makes two sendings one Task.
-  await call(context, "http-bridge", (target) => ({ method: "POST", path: tasksPath(target), body }), {
-    read: null,
-    taskId,
-    signal,
-  });
-  tools.serve(taskId);
+  try {
+    // The Task ID makes two sendings one Task.
+    await call(context, "http-bridge", (target) => ({ method: "POST", path: tasksPath(target), body }), {
+      read: null,
+      taskId,
+      signal,
+    });
+  } catch (error) {
+    hosted.failed();
+    throw error;
+  }
+  hosted.submitted();
   return agentResponse(shared, taskId, reader);
 }
 

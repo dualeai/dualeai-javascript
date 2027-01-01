@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { inspect } from "node:util";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as dualeai from "dualeai";
@@ -68,6 +69,31 @@ test("a text comes back as it was written, as many times as it is read", async (
   assert.equal(await task.result(), "Hello.");
   // Another process, or the same one after a restart.
   assert.equal(await sdk.openTask(TASK).result(), "Hello.");
+});
+
+test("the connection of a Task that ended serves the next requests", async () => {
+  async function* events(): AsyncGenerator<string> {
+    yield block(completed("Hello.", null), 0);
+    // The end comes a moment behind, as on a line.
+    await delay(20);
+  }
+  platform.on("http-bridge", "GET", `${TASKS}/${TASK}`, () => ({ events: events() }));
+  const task = sdk.openTask(TASK);
+  for (let read = 0; read < 5; read += 1) await task.result();
+  const ports = platform.outer.map(({ port }) => port);
+  // Two at most: the key and the credential leave at once.
+  assert.ok(new Set(ports).size <= 2, ports.join());
+});
+
+test("a result does not wait for an answer that never ends", async () => {
+  async function* events(): AsyncGenerator<string> {
+    yield block(completed("Hello.", null), 0);
+    await new Promise(() => undefined);
+  }
+  platform.on("http-bridge", "GET", `${TASKS}/${TASK}`, () => ({ events: events() }));
+  const startedAt = performance.now();
+  assert.equal(await sdk.openTask(TASK).result(), "Hello.");
+  assert.ok(performance.now() - startedAt < 5_000);
 });
 
 test("a schema gives an object, a list or a single value", async () => {
@@ -331,8 +357,8 @@ test("each step is the whole text so far, whatever the order of its pieces", asy
   live.send(delta(10, "?", 1));
   live.send(delta(0, "Good", 2));
   assert.equal(await now(), "Good");
-  // The Agent can call a Tool while it writes.
-  live.send({ type: "tool.use", timestamp, tool_call_id: "call-1", name: "lookup", input: {}, deadline_at: null });
+  // An event of a later version of Duale AI.
+  live.send({ type: "task.weather", timestamp });
   live.send(delta(11, "?", 1));
   live.send(delta(1, " day", 2));
   assert.equal(await now(), "Good day");

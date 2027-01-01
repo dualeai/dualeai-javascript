@@ -1,22 +1,20 @@
-// An SDK whose Agent is a function of your test. Only the network is replaced: the options, the Tools and their checks,
-// the live text, the check of the result and the errors are the real ones.
+// An SDK whose Agent is a function of your test. Only the network and the host of the Tools are replaced: the options, the
+// Tools and their checks, the live text, the check of the result and the errors are the real ones.
 import { z, type ZodType } from "zod";
 import { consoleLogger } from "./config.js";
-import { TIMING } from "./context.js";
+import { Context, TIMING } from "./context.js";
 import type { Timing } from "./context.js";
-import { abortable, isTaskEnd } from "./events/client.js";
+import { abortable, isTaskEnd, settlesWithin } from "./events/client.js";
 import type { TaskEnd } from "./events/client.js";
 import { lost } from "./events/transport.js";
 import type { OutgoingRequest, Service, Target, Transport } from "./events/transport.js";
 import type { ErrorCode } from "./exceptions.js";
 import type {
-  AgentRegistrationMessage,
   BridgeSSEEvent,
   BridgeTaskContinueRequest,
   BridgeTaskCreateRequest,
   BridgeTaskErrorResponse,
   BridgeTaskResult,
-  BridgeToolResultsRequest,
   TaskStopCause,
 } from "./models/bridge.types.js";
 import { bridgeBridgeSSEEventSchema } from "./models/bridge.zod.js";
@@ -39,9 +37,43 @@ import type {
 import { taskLlmCostTaskCostByCurrencySchema } from "./models/task-llm-cost.zod.js";
 import type { TaskOutcome, TaskStatus } from "./models/task-outcome.types.js";
 import { taskStopTaskStopRequestSchema } from "./models/task-stop.zod.js";
-import { isJsonObject } from "./result-schema.js";
+import { checkedTaskId } from "./response.js";
+import { checkOptions, isJsonObject } from "./result-schema.js";
 import { buildSdk } from "./sdk.js";
-import type { DualeAISDK, JsonObject } from "./types.js";
+import { formatToolError } from "./tools/errors.js";
+import { DeclaredTools, NO_TOOLS } from "./tools/host.js";
+import type { ToolHost } from "./tools/host.js";
+import { logFailure, runTool } from "./tools/run.js";
+import type { Outcome } from "./tools/run.js";
+import { resultMessage } from "./tools/serialization.js";
+import type { DualeAISDK, JsonObject, TaskParticipant, ToolContext } from "./types.js";
+import { toHex } from "./wire.js";
+
+/** The Task that a test calls a Tool for. */
+interface CallToolOptions {
+  /** 10 to 128 letters, digits, "_" or "-", as in `ask()`. */
+  taskId?: string | undefined;
+  /** Who started the Task. */
+  startedBy?: TaskParticipant | undefined;
+}
+
+/** What `createMockSdk()` gives: a whole SDK, and what the test of a Tool needs. */
+export interface MockSdk extends DualeAISDK {
+  /**
+   * What Duale AI gets of each declared Tool. A test that compares it shows each change of what the model reads. Only the
+   * name differs there: Duale AI makes another one from it.
+   */
+  readonly tools: readonly { readonly name: string; readonly description: string; readonly parameters: JsonObject }[];
+  /**
+   * Runs a declared Tool with its checks and its time limit, as for an Agent, and gives what the model would read. A value
+   * that is not text or an object comes as `{ result }`. When the Tool fails, throws an error whose message is the text
+   * that the model would read: its `cause` is the error of the function. After the time limit, the `cause` is a
+   * `TimeoutError`, and Duale AI has its own words for the model. A `TryAnotherHost` comes out as it is. A name
+   * that is not declared throws a `TypeError`. By default, the Task has a new ID, and a service account of the mock
+   * started it.
+   */
+  callTool<Result = JsonObject | string>(name: string, input: object, options?: CallToolOptions): Promise<Result>;
+}
 
 /** One Task, as the function that plays the Agent sees it. */
 export interface MockTask {
@@ -50,10 +82,7 @@ export interface MockTask {
   readonly parentTaskId: string | null;
   readonly objective: string;
   readonly files: readonly { readonly filename: string; readonly description: string }[];
-  /**
-   * Runs a Tool declared on this SDK, with its checks, and gives what the model would read. When the Tool fails, throws
-   * an error whose message is the text that the model would read: the console shows the whole error.
-   */
+  /** Runs a Tool declared on this SDK, as `callTool()` of the SDK does. */
   callTool<Result = JsonObject | string>(name: string, input: object): Promise<Result>;
   /** Adds live text, for `streamText()`, when the request says `streaming: true`. */
   write(text: string): void;
@@ -83,6 +112,9 @@ const SHORT: Timing = {
   stepMs: 1,
   closeMs: 1_000,
 };
+/** Who starts the Tasks of a mock, unless the test says who. */
+const STARTED_BY: TaskParticipant = { id: "service_account:mock-account" };
+
 /** The failures after which a new Task with the same request can succeed. Nothing enforces this list. */
 const RETRYABLE: ReadonlySet<ErrorCode> = new Set(["LLM_PROVIDERS_UNAVAILABLE", "PARENT_TASK_UNAVAILABLE"]);
 
@@ -212,22 +244,108 @@ interface HeldLibrary {
   readonly documents: Map<string, PublicIndexedDocument>;
 }
 
+/** Runs the Tools without a network. */
+class MockHost implements ToolHost {
+  readonly #context: Context;
+  readonly #declared = new DeclaredTools();
+  readonly #calls = new Set<Promise<unknown>>();
+  readonly #closed = Promise.withResolvers<undefined>();
+  readonly tool = this.#declared.tool;
+
+  constructor(context: Context) {
+    this.#context = context;
+  }
+
+  get tools(): MockSdk["tools"] {
+    // As the model gets them: a test then compares them with a plain object.
+    return throughJson(Array.from(this.#declared.all.values(), ({ published }) => published.tool)) as MockSdk["tools"];
+  }
+
+  readonly serveTools = async (): Promise<void> => {
+    this.#context.closed.throwIfAborted();
+    await this.#declared.serve(() => abortable(this.#closed.promise, this.#context.closed));
+  };
+  host(): Promise<typeof NO_TOOLS> {
+    return Promise.resolve(NO_TOOLS);
+  }
+  async close(): Promise<void> {
+    this.#closed.resolve(undefined);
+    await settlesWithin(Promise.allSettled(this.#calls), this.#context.timing.closeMs);
+  }
+
+  async call(name: string, input: object, taskId: string, startedBy: TaskParticipant): Promise<JsonObject | string> {
+    const { closed } = this.#context;
+    closed.throwIfAborted();
+    const call = this.#run(name, input, taskId, startedBy);
+    this.#calls.add(call);
+    try {
+      return await abortable(call, closed);
+    } finally {
+      this.#calls.delete(call);
+    }
+  }
+
+  /** As a real call, but for its messages. */
+  async #run(name: string, input: object, taskId: string, startedBy: TaskParticipant): Promise<JsonObject | string> {
+    const tool = this.#declared.all.get(name);
+    if (tool === undefined) {
+      const names = [...this.#declared.all.keys()].join(", ") || "none";
+      throw new TypeError(`No Tool "${name}" is declared on this SDK. Declared: ${names}.`);
+    }
+    const toolCallId = toHex(crypto.getRandomValues(new Uint8Array(32)));
+    const [start, late] = [performance.now(), new AbortController()];
+    const timer = setTimeout(() => {
+      late.abort(new DOMException("The function gave no answer in time.", "TimeoutError"));
+    }, tool.timeoutMs);
+    const context: ToolContext = {
+      signal: AbortSignal.any([late.signal, this.#context.closed]),
+      remainingMs: () => Math.max(0, start + tool.timeoutMs - performance.now()),
+      taskId,
+      toolCallId,
+      startedBy,
+      correctedBy: [],
+    };
+    let outcome: Outcome;
+    try {
+      const sent = throughJson(input) as Record<string, unknown>;
+      outcome = await abortable(runTool(tool, sent, context, this.#context), late.signal);
+      if (outcome.type === "value") {
+        const { output } = outcome;
+        // Duale AI refuses a result that is too long.
+        resultMessage(name, { type: "result", tool_call_id: toolCallId, run: 1, result: { type: "success", output } });
+        return output;
+      }
+    } catch (error) {
+      outcome = { type: "failure", error };
+    } finally {
+      clearTimeout(timer);
+    }
+    const { type, error } = outcome;
+    if (type === "release") throw error;
+    const names = { tool: name, startedBy: startedBy.id, taskId, toolCallId };
+    logFailure(this.#context.log, names, performance.now() - start, error);
+    throw new Error(formatToolError(error), { cause: error });
+  }
+}
+
 /** Answers from memory what Duale AI answers from the network. */
 class MockTransport implements Transport {
-  readonly #agent: (task: MockTask) => unknown;
+  readonly #agent: ((task: MockTask) => unknown) | undefined;
   readonly #lose: () => void;
+  readonly #callTool: (name: string, input: object, taskId: string) => Promise<JsonObject | string>;
   readonly #tasks = new Map<string, HeldTask>();
   readonly #libraries = new Map<string, HeldLibrary>();
-  /** The names of the published Tools. */
-  #tools: readonly string[] = [];
-  /** The Tool calls that wait for a result, by their ID. */
-  readonly #calls = new Map<string, PromiseWithResolvers<JsonObject | string>>();
   /** Resolves with the next event of any Task. */
   #news = Promise.withResolvers<undefined>();
 
-  constructor(agent: (task: MockTask) => unknown, lose: () => void) {
+  constructor(
+    agent: ((task: MockTask) => unknown) | undefined,
+    lose: () => void,
+    callTool: (name: string, input: object, taskId: string) => Promise<JsonObject | string>,
+  ) {
     this.#agent = agent;
     this.#lose = lose;
+    this.#callTool = callTool;
   }
 
   send(service: Service, request: (target: Target) => OutgoingRequest, signal: AbortSignal): Promise<Response> {
@@ -249,25 +367,22 @@ class MockTransport implements Transport {
       });
   }
 
+  prepare(): Promise<void> {
+    return Promise.resolve();
+  }
   put(): Promise<Response> {
     return Promise.resolve(new Response(null, { headers: { etag: '"mock"' } }));
   }
-
-  readonly now = Date.now;
 
   close(): void {
     // Nothing is open.
   }
 
   #bridge(signal: AbortSignal, steps: string[], body: unknown): Response {
-    if (steps[0] === "agent") {
-      this.#tools = (body as AgentRegistrationMessage).tools.map(({ tool }) => tool.name);
-      return new Response(null, { status: 202 });
-    }
     // The path of the Tasks is `tenants/<ID>/agents/<ID>/tasks`.
     const [name, action] = steps.slice(5);
     if (name === undefined) {
-      this.#submit(body as BridgeTaskCreateRequest | BridgeTaskContinueRequest | BridgeToolResultsRequest);
+      this.#submit(body as BridgeTaskCreateRequest | BridgeTaskContinueRequest);
       return new Response(null, { status: 202 });
     }
     const task = this.#task(name);
@@ -352,14 +467,10 @@ class MockTransport implements Transport {
     this.#tell();
   }
 
-  #submit(request: BridgeTaskCreateRequest | BridgeTaskContinueRequest | BridgeToolResultsRequest): void {
-    if (request.type === "tool_results") {
-      for (const result of request.tool_results) {
-        const call = this.#calls.get(result.tool_call_id);
-        if (result.type === "success") call?.resolve(result.output);
-        else call?.reject(new Error(result.message));
-      }
-      return;
+  #submit(request: BridgeTaskCreateRequest | BridgeTaskContinueRequest): void {
+    const agent = this.#agent;
+    if (agent === undefined) {
+      throw new TypeError("This createMockSdk() has no Agent: give it the function that does the Tasks.");
     }
     // The same ID gives back the first Task, even when the request changed.
     if (this.#tasks.has(request.task_id)) return;
@@ -374,22 +485,30 @@ class MockTransport implements Transport {
     this.#tasks.set(request.task_id, task);
     // Duale AI accepts the request, then waits for the parent until the deadline.
     if (request.type === "continue" && parent === undefined) this.#add(task, failure("PARENT_TASK_UNAVAILABLE"));
-    else void this.#play(task, request);
+    else void this.#play(agent, task, request);
   }
 
   /** Runs the function of the test, and ends the Task as it says. */
-  async #play(task: HeldTask, request: BridgeTaskCreateRequest | BridgeTaskContinueRequest): Promise<void> {
+  async #play(
+    agent: (task: MockTask) => unknown,
+    task: HeldTask,
+    request: BridgeTaskCreateRequest | BridgeTaskContinueRequest,
+  ): Promise<void> {
     const end = (data: BridgeSSEEvent["data"]): never => {
       this.#add(task, data);
       throw new Error("This Task is over");
     };
     try {
-      const returned = await this.#agent({
+      const returned = await agent({
         taskId: request.task_id,
         parentTaskId: request.type === "continue" ? request.parent_task_id : null,
         objective: request.objective,
         files: (request.attachments ?? []).map(({ filename, description }) => ({ filename, description })),
-        callTool: async <Result>(name: string, input: object) => (await this.#callTool(task, name, input)) as Result,
+        callTool: async <Result>(name: string, input: object) => {
+          // This ends a function that goes on after its Task.
+          if (isOver(task)) throw new Error("This Task is over");
+          return (await this.#callTool(name, input, request.task_id)) as Result;
+        },
         write: (text) => {
           if (!task.streaming || text === "") return;
           this.#add(task, { type: "content.delta", delta: text, generation: 1, sequence: task.events.length });
@@ -418,25 +537,6 @@ class MockTransport implements Transport {
       task.fault = { error };
       this.#tell();
     }
-  }
-
-  #callTool(task: HeldTask, name: string, input: object): Promise<JsonObject | string> {
-    if (!this.#tools.includes(name)) {
-      throw new TypeError(`No Tool "${name}" is declared on this SDK. Declared: ${this.#tools.join(", ") || "none"}.`);
-    }
-    const id = crypto.randomUUID();
-    const call = Promise.withResolvers<JsonObject | string>();
-    this.#calls.set(id, call);
-    this.#add(task, {
-      type: "tool.use",
-      timestamp: now(),
-      tool_call_id: id,
-      name,
-      input: throughJson(input) as Record<string, never>,
-      // The longest time that a Tool can have: the SDK ends the function at the time limit of its declaration.
-      deadline_at: inOneHour(),
-    });
-    return call.promise;
   }
 
   #library(method: string, [first, section, documentId]: string[], query: URLSearchParams, body: unknown): Response {
@@ -538,20 +638,36 @@ class MockTransport implements Transport {
  * An SDK whose Agent is your function: it returns what the Agent writes, before your schema reads it. It needs no token
  * and no network, and reads nothing from the environment. An error of your own that it throws comes out of `result()` as
  * it is. For a failure of Duale AI, use `task.fail()`, `task.stop()` or `task.disconnect()`. A `TypeError` comes out too
- * when it returns nothing, or data for a request of text.
+ * when it returns nothing, or data for a request of text. To test your Tools alone, leave the function out, and use
+ * `callTool()`: `serveTools()` only waits for `close()` here.
  *
  * `status()` and `llmCost()` change at once. Test the other answers too: null, with an ID that no request used, and
  * `"running"`, read before your function returns.
  *
  * With Jest, run the tests in the `node` environment with `NODE_OPTIONS=--experimental-vm-modules`.
  */
-export function createMockSdk(agent: (task: MockTask) => unknown): DualeAISDK {
-  const closed = new AbortController();
-  const transport = new MockTransport(agent, () => {
-    closed.abort(lost("Duale AI cannot be reached.", undefined));
-    // Without this, the SDK would try for ever to read the Tool calls.
-    void sdk.close();
-  });
-  const sdk = buildSdk({ transport, timing: SHORT, log: consoleLogger }, closed);
-  return sdk;
+export function createMockSdk(agent?: (task: MockTask) => unknown): MockSdk {
+  const transport = new MockTransport(
+    agent,
+    () => {
+      context.close(lost("Duale AI cannot be reached.", undefined));
+    },
+    (name, input, taskId) => host.call(name, input, taskId, STARTED_BY),
+  );
+  const context: Context = new Context({ transport, timing: SHORT, log: consoleLogger });
+  const host = new MockHost(context);
+  return {
+    ...buildSdk(context, host),
+    get tools() {
+      return host.tools;
+    },
+    async callTool<Result>(name: string, input: object, options?: CallToolOptions) {
+      checkOptions("callTool()", options, ["taskId", "startedBy"]);
+      const taskId =
+        options?.taskId === undefined
+          ? `mock-task-${crypto.randomUUID()}`
+          : checkedTaskId("callTool()", options.taskId);
+      return (await host.call(name, input, taskId, options?.startedBy ?? STARTED_BY)) as Result;
+    },
+  };
 }

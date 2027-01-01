@@ -39,6 +39,11 @@
       "workerd": "./dist/wasm-workerd.js",
       "default": "./dist/wasm-inline.js"
     },
+    "#thread": {
+      "browser": "./dist/thread-none.js",
+      "workerd": "./dist/thread-none.js",
+      "default": "./dist/thread-inline.js"
+    },
     "#shipped-roots": "./dist/shipped-roots.js"
   },
   "files": [
@@ -55,13 +60,16 @@
     "@dualeai/hpke-http": "^6.0",
     "@eslint/js": "10.0.1",
     "@types/node": "24.19.5",
+    "@types/ws": "8.18.2",
     "@valibot/to-json-schema": "1.8.1",
     "arktype": "3.0.11",
+    "esbuild": "0.28.2",
     "eslint": "10.17.0",
     "knip": "6.59.0",
     "prettier": "3.10.3",
     "typescript": "6.0.3",
     "typescript-eslint": "8.77.0",
-    "valibot": "1.6.0"
+    "valibot": "1.6.0",
+    "ws": "8.23.4"
   }
 }

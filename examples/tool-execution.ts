@@ -9,7 +9,7 @@ sdk.tool(
     name: "lookup_stock",
     description: "Return the units available for one product.",
     inputSchema: z.object({ sku: z.string().describe("Product code, such as sku-widget") }),
-    timeoutMs: 5_000,
+    timeoutMs: 30_000,
   },
   ({ sku }) => ({ sku, available: 12 }),
 );

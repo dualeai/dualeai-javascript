@@ -37,8 +37,6 @@ export interface Waiter {
   /** Put on every error. */
   readonly taskId: string | null;
   readonly signal: AbortSignal | undefined;
-  /** Tries for as long as the failure can pass, not `timing.attempts` times. */
-  readonly patient?: true;
 }
 export interface CallSettings<T> extends Waiter {
   /** Null when the answer has no body. */
@@ -76,13 +74,13 @@ interface Try {
 /** Tries `work` until it succeeds, fails too often in a row, or fails in a way that no try repairs. */
 export async function attempt<T>(
   context: Context,
-  { taskId, signal, patient }: Waiter,
+  { taskId, signal }: Waiter,
   work: (once: Try) => Promise<T>,
 ): Promise<T> {
   const { log, timing } = context;
   const ended = eitherSignal(context.closed, signal);
   let failures = 0;
-  let error: DualeAIError | undefined;
+  let error: DualeAIError;
   for (;;) {
     const own = new AbortController();
     const once = AbortSignal.any([ended, own.signal]);
@@ -102,12 +100,10 @@ export async function attempt<T>(
         },
       });
     } catch (caught) {
-      // The time of patient work is over: its last failure says why, which the signal does not.
-      if (patient && signal?.aborted && error !== undefined) throw error;
       signal?.throwIfAborted();
       error = publicError(once.aborted ? once.reason : caught, taskId);
       failures += 1;
-      if (context.closed.aborted || !error.retryable || (!patient && failures >= timing.attempts)) throw error;
+      if (context.closed.aborted || !error.retryable || failures >= timing.attempts) throw error;
     } finally {
       clearTimeout(timer);
       own.abort();
@@ -115,18 +111,18 @@ export async function attempt<T>(
 
     const seconds = error.problemDetails?.retryAfterSeconds ?? null;
     const asked = seconds !== null ? seconds * 1_000 : error.code === TOO_MANY_REQUESTS ? timing.crowdedWaitMs : 0;
-    if (!patient && asked > LONGEST_WAIT_MS) throw error;
+    if (asked > LONGEST_WAIT_MS) throw error;
     // The random part spreads the calls that failed together.
     const usual = Math.min(timing.firstWaitMs * 2 ** (failures - 1), timing.lastWaitMs);
     const ms = Math.max(asked, usual) + Math.random() * timing.firstWaitMs;
-    // A long outage is worth one warning.
-    const level = failures === timing.attempts ? "warn" : "info";
-    log[level](`${error.message} The SDK tries again.`, { waitMs: Math.round(ms), taskId });
+    log.info(`${error.message} The SDK tries again.`, { waitMs: Math.round(ms), taskId });
     // After an abort, the next try gives its reason.
     await wait(ms, ended).catch(() => undefined);
   }
 }
 
+/** Something on the way can keep an answer open after the event that ends the Task: the result does not wait for it. */
+const ANSWER_END_MS = 100;
 /** A longer wait asked by Duale AI becomes an error that says how long. */
 const LONGEST_WAIT_MS = 60_000;
 
@@ -170,8 +166,16 @@ export function followTask(
         // A sign of life, or an event of a later version.
         if (schema === undefined) continue;
         const event = readWire<TaskEvent>(schema, parseJson(fieldOf(block, "data") ?? "", type), type);
-        if (isTaskEnd(event)) return event;
-        onEvent(event);
+        if (!isTaskEnd(event)) {
+          onEvent(event);
+          continue;
+        }
+        // The answer ends right behind. Over HTTP/1.1, its connection serves the next request only when it was read whole.
+        await settlesWithin(
+          parts.read().catch(() => undefined),
+          ANSWER_END_MS,
+        );
+        return event;
       }
     }
   });
@@ -199,7 +203,7 @@ export function taskFailure({ data }: BridgeTaskErrorResponse, taskId: string): 
 }
 
 /** The error of an encrypted answer that is not a success. */
-function refusal(response: Response, text: string, namesAgent: boolean): DualeAIError {
+export function refusal(response: Response, text: string, namesAgent: boolean): DualeAIError {
   return encryptionRefusal(response, text) ?? (namesAgent ? agentError : answerError)(response.status, problemOf(text));
 }
 

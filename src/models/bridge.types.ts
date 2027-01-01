@@ -11,55 +11,11 @@ import type { RoutingPolicy } from "./routing-policy.types.js";
 import type { TaskId } from "./task-id.types.js";
 import type { Tool } from "./tool.types.js";
 import type { ToolCallId } from "./tool-call-id.types.js";
+import type { ToolName } from "./tool-name.types.js";
 /**
- * Public HTTP and SSE contracts for creating and continuing Tasks, submitting Tool Results, and managing SDK Tools for an Agent Identity. SDK Tools are your own functions, which an SDK Tool Host runs.
+ * Public HTTP, SSE and WebSocket contracts for creating and continuing Tasks, and for running SDK Tools for an Agent Identity. SDK Tools are your own functions, which an SDK Tool Host runs.
  */
 export type Bridge = GeneratedJsonValue;
-/**
- * Reports that one SDK process is shutting down. Its Tools stay available for a short time after it stops.
- */
-export type AgentDeregistrationMessage = {
-  agent_id: AgentId;
-  process_id: string;
-  deregistration_publication_id: string;
-  reason: string;
-  time: string;
-};
-/**
- * Whether this SDK process can serve registered Tool Calls.
- */
-export type HeartbeatStatus = "healthy" | "degraded" | "unhealthy";
-/**
- * Reports whether one SDK process can continue serving its registered Tools.
- */
-export type AgentHeartbeatMessage = {
-  agent_id: AgentId;
-  process_id: string;
-  status: HeartbeatStatus;
-  time: string;
-  config_hash: string;
-  heartbeat_publication_id: string;
-};
-/**
- * Times at which Duale AI received and answered the heartbeat.
- */
-export type AgentHeartbeatResponse = { server_received_at: string; server_sent_at: string; client_sent_at: string };
-/**
- * Registration of one SDK Tool for an Agent Identity. `tool` describes the callable Tool. `timeout_seconds` limits how long its result can be accepted.
- */
-export type RegisteredTool = { tool: Tool; timeout_seconds: number };
-/**
- * Registers the complete set of Tools that one SDK process serves for its Agent Identity.
- */
-export type AgentRegistrationMessage = {
-  agent_id: AgentId;
-  process_id: string;
-  tools: RegisteredTool[];
-  config_hash: string;
-  manifest_publication_id: string;
-  time: string;
-  sdk_version: string;
-};
 /**
  * SSE `content.delta` event carrying one fragment of the streamed answer text.
  */
@@ -94,17 +50,6 @@ export type BridgeTaskStoppedResponse = {
   reason: string;
 };
 /**
- * SSE `tool.use` event that asks for a Tool to run.
- */
-export type BridgeToolUseResponse = {
-  type: "tool.use";
-  timestamp: string;
-  tool_call_id: ToolCallId;
-  name: string;
-  input: { [key: string]: JsonValue };
-  deadline_at: string | null;
-};
-/**
  * SSE envelope for one Task event. The `data.type` value identifies the payload shape.
  */
 export type BridgeSSEEvent = {
@@ -112,7 +57,6 @@ export type BridgeSSEEvent = {
   data:
     | BridgeContentDeltaResponse
     | BridgeContentResetResponse
-    | BridgeToolUseResponse
     | BridgeTaskCompletedResponse
     | BridgeTaskErrorResponse
     | BridgeTaskStoppedResponse;
@@ -152,25 +96,204 @@ export type BridgeTaskCreateRequest = {
   deadline: string;
 };
 /**
- * Failed result for one Tool Call.
+ * One SDK Tool that a host provides: its definition and its time limit.
  */
-export type BridgeToolResultError = { type: "error"; tool_call_id: ToolCallId; message: string };
+export type RegisteredTool = { tool: Tool; timeout_seconds: number };
 /**
- * Successful result for one Tool Call.
+ * A person or a service account that wrote to a Task, as Duale AI verified it.
  */
-export type BridgeToolResultSuccess = {
-  type: "success";
-  tool_call_id: ToolCallId;
-  output: { [key: string]: JsonValue } | string;
+export type TaskParticipant = { id: string };
+/**
+ * An SDK Tool that this host gets no Tool Call for, because several of its runs in a row gave no result.
+ */
+export type ToolCircuit = { agent_id: AgentId; tool_name: ToolName; remaining_ms: number };
+/**
+ * Number that this host gives to the registration. It stays the same in every message and on every connection, and no other registration of this host ever has it.
+ */
+export type ToolRegistrationRegistration = number;
+/**
+ * One registration, or the whole connection, is over.
+ */
+export type ToolHostClosed = {
+  type: "closed";
+  registration: ToolRegistrationRegistration | null;
+  problem: ProblemDetails | null;
 };
 /**
- * Submits Tool Results to the Task whose `tool.use` events requested them. The Task then continues. Set `type` to `tool_results`.
+ * Number of this run of the Tool Call. The first run is 1.
  */
-export type BridgeToolResultsRequest = {
-  type: "tool_results";
+export type ToolRunRun = number;
+/**
+ * Identifier of the Tool Call. It is the same in every run of the Tool Call, and no other Tool Call has it.
+ */
+export type ToolRunToolCallId = ToolCallId;
+/**
+ * This host is ready to start an offered run. Start it only after `start` names it.
+ */
+export type ToolHostConfirm = { type: "confirm"; tool_call_id: ToolRunToolCallId; run: ToolRunRun };
+/**
+ * Place of this message among every `hello` and every `heartbeat` that this host sent: 1, then 2. A new connection goes on from the last number.
+ */
+export type ToolHostHelloNumber = number;
+/**
+ * One run of a Tool Call.
+ */
+export type ToolRun = { tool_call_id: ToolRunToolCallId; run: ToolRunRun };
+/**
+ * Every run that this host still has, from its `confirm` to its `receipt`. Leave out a run that `stop` named, even when its function still runs.
+ */
+export type ToolHostHelloRuns = ToolRun[];
+/**
+ * This host still runs. Duale AI answers at once. Without an answer, open a new connection.
+ */
+export type ToolHostHeartbeat = { type: "heartbeat"; number: ToolHostHelloNumber; runs: ToolHostHelloRuns };
+/**
+ * Answer to a heartbeat.
+ */
+export type ToolHostHeartbeatAnswer = { type: "heartbeat"; number: ToolHostHelloNumber; open_circuits: ToolCircuit[] };
+/**
+ * Send a heartbeat now.
+ */
+export type ToolHostHeartbeatRequest = { type: "heartbeat_request" };
+/**
+ * Identifier of the set of SDK Tools, as an earlier answer gave it. Every host of the Agent Identity with the same set can use it.
+ */
+export type ToolRegistrationToolsId = string;
+/**
+ * SDK Tools that a host provides for one Agent Identity.
+ */
+export type ToolRegistration = {
+  registration: ToolRegistrationRegistration;
+  agent_id: AgentId;
+  task_id?: TaskId | undefined;
+  tools?: [RegisteredTool, ...RegisteredTool[]] | undefined;
+  tools_id?: ToolRegistrationToolsId | undefined;
+};
+/**
+ * First message of each connection: what this host is, what it provides, and what it still runs. Duale AI answers each run in `runs` with `start`, `stop`, or the `receipt` of its result. An offered run that `runs` does not name is over: its Tool Call is offered again at once, to any host.
+ */
+export type ToolHostHello = {
+  type: "hello";
+  process_id: string;
+  machine_name: string;
+  number: ToolHostHelloNumber;
+  registrations: ToolRegistration[];
+  runs: ToolHostHelloRuns;
+};
+/**
+ * One Tool Call that this host is asked to run. Within 5 seconds, send `confirm`, or a `result` of type `release` when this host cannot run it. Without an answer, another host gets it, and this one might stop getting calls to this Tool for a moment.
+ */
+export type ToolHostOffer = {
+  type: "offer";
+  tool_call_id: ToolRunToolCallId;
+  run: ToolRunRun;
+  registration: ToolRegistrationRegistration;
   task_id: TaskId;
-  tool_results: [
-    BridgeToolResultSuccess | BridgeToolResultError,
-    ...(BridgeToolResultSuccess | BridgeToolResultError)[],
-  ];
+  tool_name: ToolName;
+  input: { [key: string]: JsonValue };
+  remaining_ms: number;
+  started_by: TaskParticipant;
+  corrected_by: TaskParticipant[];
 };
+/**
+ * Why a run no longer counts.
+ */
+export type ToolRunEndReason =
+  "answered" | "moved" | "time_limit" | "task_ended" | "access_lost" | "tool_gone" | "hosts_lost" | "unknown";
+/**
+ * Whether the result of a run counted. Do not send the result again.
+ */
+export type ToolHostReceipt = {
+  type: "receipt";
+  tool_call_id: ToolRunToolCallId;
+  run: ToolRunRun;
+  refused_because: ToolRunEndReason | null;
+};
+/**
+ * Answer to one registration.
+ */
+export type ToolHostRegistered = {
+  type: "registered";
+  registration: ToolRegistrationRegistration;
+  tools_id: ToolRegistrationToolsId | null;
+};
+/**
+ * Start this run now. It changes nothing for a run that already started.
+ */
+export type ToolHostStart = { type: "start"; tool_call_id: ToolRunToolCallId; run: ToolRunRun };
+/**
+ * This run no longer counts. If it started, stop it. If not, do not start it.
+ */
+export type ToolHostStop = { type: "stop"; tool_call_id: ToolRunToolCallId; run: ToolRunRun; reason: ToolRunEndReason };
+/**
+ * What Duale AI tells an SDK Tool Host. Ignore a message whose `type` you do not know.
+ */
+export type ToolHostInstruction =
+  | ToolHostRegistered
+  | ToolHostOffer
+  | ToolHostStart
+  | ToolHostStop
+  | ToolHostReceipt
+  | ToolHostHeartbeatAnswer
+  | ToolHostHeartbeatRequest
+  | ToolHostClosed;
+/**
+ * Adds registrations to this connection, or sends the SDK Tools of one that `registered` asked for.
+ */
+export type ToolHostRegister = { type: "register"; registrations: [ToolRegistration, ...ToolRegistration[]] };
+/**
+ * The Tool failed. The model reads the message.
+ */
+export type ToolRunError = { type: "error"; message: string };
+/**
+ * This host does not finish the Tool Call. Another host can run it.
+ */
+export type ToolRunRelease = { type: "release"; may_have_acted: boolean };
+/**
+ * The Tool returned a value.
+ */
+export type ToolRunSuccess = { type: "success"; output: { [key: string]: JsonValue } | string };
+/**
+ * How one run ended. Send it as soon as the run ends, then once more on each new connection until its `receipt` comes.
+ */
+export type ToolHostResult = {
+  type: "result";
+  tool_call_id: ToolRunToolCallId;
+  run: ToolRunRun;
+  result: ToolRunSuccess | ToolRunError | ToolRunRelease;
+};
+/**
+ * How many Tool Calls this host can start. Send it after each `hello`, and each time that the number changes.
+ */
+export type ToolHostSlots = { type: "slots"; offers_allowed: number; stopping: boolean };
+/**
+ * Ends one registration. Send it when the host has no run left for it.
+ */
+export type ToolHostUnregister = { type: "unregister"; registration: ToolRegistrationRegistration };
+/**
+ * What an SDK Tool Host tells Duale AI. An SDK Tool Host, or host, is one running process that provides SDK Tools. It opens a WebSocket connection and sends `hello` first. Then it sends a `heartbeat` every 3 seconds while it has a run, and every 20 seconds otherwise. When a host with runs sends nothing for 10 seconds, its Tool Calls go to another host.
+ */
+export type ToolHostMessage =
+  | ToolHostHello
+  | ToolHostRegister
+  | ToolHostUnregister
+  | ToolHostSlots
+  | ToolHostConfirm
+  | ToolHostResult
+  | ToolHostHeartbeat;
+/**
+ * Size of one message of an SDK Tool Host, in bytes. Duale AI closes the connection of a host that sends a larger one.
+ */
+export type ToolHostMessageBytes = number;
+/**
+ * Size of one WebSocket message, in bytes, in both directions. A larger message travels in binary pieces of exactly the maximum, and a smaller piece, even empty, ends it.
+ */
+export type ToolHostPieceBytes = number;
+/**
+ * Length of the output of an SDK Tool, in characters. An object counts as its JSON text, where an accented letter counts as six characters.
+ */
+export type ToolRunOutputCharacters = number;
+/**
+ * Number of objects and lists that the output of an SDK Tool holds inside one another.
+ */
+export type ToolRunOutputLevels = number;

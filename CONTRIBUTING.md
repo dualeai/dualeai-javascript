@@ -6,7 +6,8 @@ $ make test        # static checks, then the tests on Node and Bun
 $ make lint        # ESLint --fix, then Prettier
 ```
 
-You need Node 24 or later, npm, and Bun 1.4 or later.
+You need Node 24 or later, npm, Bun 1.4 or later, and `openssl`: each test run makes its own
+certificate, and stores none.
 
 `make test` and `make lint` must be green before a pull request. CI runs `make test` on
 every supported version of Node and Bun, `make func-browser` in Chrome and Safari, and

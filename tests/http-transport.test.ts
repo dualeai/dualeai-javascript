@@ -239,43 +239,6 @@ test("a wrong clock is named, and nothing is sent again", async (t) => {
   }
 });
 
-test("the time of Duale AI is known on a machine whose clock is wrong", async (t) => {
-  // The platform tells whole seconds: the end of one shows what they cost.
-  stopClock(t)(999);
-  const at = Date.now();
-  assert.equal(transport.now(), at);
-  for (const [aheadMs, shownMs] of [
-    [20_000, 20_999],
-    [-200_000, -199_001],
-    [0, 999],
-  ] as const) {
-    platform.clockSkew(aheadMs);
-    assert.equal((await send(transport, "/v1/hpke/none")).status, 404);
-    assert.equal(at - transport.now(), shownMs);
-  }
-});
-
-test("an answer that gives no time leaves the known one", async (t) => {
-  stopClock(t);
-  platform.clockSkew(20_000);
-  assert.equal((await send(transport, "/v1/hpke/none")).status, 404);
-  const known = transport.now();
-  assert.equal(Date.now() - known, 20_000);
-  const toPlatform = globalThis.fetch;
-  globalThis.fetch = async (input, init) => {
-    const body = await new Response(init?.body).arrayBuffer();
-    await toPlatform(input, { ...init, body });
-    return toPlatform(input, { ...init, body });
-  };
-  const twice = await send(transport, "/v1/hpke/none");
-  assert.deepEqual([twice.status, twice.headers.get("date")], [409, null]);
-  assert.equal(transport.now(), known);
-  // The answer of a proxy tells its own time.
-  platform.intercept(() => ({ status: 502 }));
-  await failureOf(send(transport, "/v1/hpke/none"));
-  assert.equal(transport.now(), known);
-});
-
 test("a request that arrives too late is sent again, and no clock is blamed", async (t) => {
   const json = { task_id: "order-1042", accepted_at: "2026-12-27T10:00:00Z" };
   platform.on("http-bridge", "POST", `${TASKS}/order-1042/stop`, () => ({ status: 202, json }));
@@ -350,6 +313,11 @@ test("an answer from outside the encryption becomes an error that says who answe
       [403, /before Duale AI could read it \(HTTP 403\).*"endpoint"/, false],
       [400, /before Duale AI could read it \(HTTP 400\)/, false],
       [302, /before Duale AI could read it \(HTTP 302\)/, false],
+      [
+        200,
+        step === "exchange" ? /could read it \(HTTP 200\)/ : /not come from Duale AI.*"endpoint"/,
+        step !== "exchange",
+      ],
     ] as const) {
       const fresh = open(platform.tokenOf(`${step}-${status}`));
       platform.intercept((request) =>
@@ -387,12 +355,29 @@ test("what something on the way gives or changes is not taken for Duale AI's", a
   }
 });
 
-test("a connection that is lost and one that never opens are errors that a later try can repair", async () => {
+test("without any answer, the error names the address, and says why in the words of the system", async () => {
   platform.on("http-bridge", "GET", "/v1/hpke/cut", () => ({ cut: true }));
-  const alone = httpTransport(resolveConfig({ endpoint: await nowhere(), token: platform.token }));
-  for (const work of [() => send(transport, "/v1/hpke/cut"), () => send(alone, "/v1/hpke/cut")]) {
-    const error = await failureOf(work());
+  const endpoint = await nowhere();
+  const alone = httpTransport(resolveConfig({ endpoint, token: platform.token }));
+  // One has its credential, and cannot get the key of the service: the encryption library drops why.
+  const { credentials } = resolveConfig({ endpoint: platform.endpoint, token: platform.token });
+  const keyless = httpTransport({ ...resolveConfig({ endpoint, token: platform.token }), credentials });
+  for (const [way, address] of [
+    [transport, platform.endpoint],
+    [alone, endpoint],
+    [keyless, endpoint],
+  ] as const) {
+    const error = await failureOf(send(way, "/v1/hpke/cut"));
     assert.ok(error instanceof DualeAIConnectionError);
+    const [start, end] = [
+      `Duale AI cannot be reached at ${address}: `,
+      " Check this address, the network, and any proxy",
+    ];
+    assert.ok(error.message.startsWith(start) && error.message.includes(end), error.message);
+    // Neither "fetch failed" nor nothing at all.
+    const word = error.message.slice(start.length, error.message.indexOf(end));
+    assert.match(word, /[a-z]{4}/i);
+    assert.doesNotMatch(word, /fetch failed|no answer|[.?!]{2}$/);
     assert.equal(error.retryable, true);
     assert.ok(error.cause instanceof Error);
   }

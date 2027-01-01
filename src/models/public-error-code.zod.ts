@@ -169,9 +169,6 @@ export const publicErrorCodeSchema = z
     z.literal("REQUEST_BODY_TOO_LARGE").meta({
       title: "Request Body Too Large",
     }),
-    z.literal("RESERVED_TOOL_NAME").meta({
-      title: "Reserved Tool Name",
-    }),
     z.literal("RESULT_UNAVAILABLE").meta({
       title: "Result Unavailable",
       description:

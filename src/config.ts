@@ -1,7 +1,8 @@
+import type { Trust } from "./events/http-transport.js";
 import { ConfigurationError } from "./exceptions.js";
 import { agentIdSchema } from "./models/agent-id.zod.js";
 import { tenantIdSchema } from "./models/tenant-id.zod.js";
-import { personCredentials, serviceCredentials } from "./platform-token.js";
+import { EXCHANGE_MS, personCredentials, serviceCredentials } from "./platform-token.js";
 import type { CredentialProvider } from "./platform-token.js";
 import { checkOptions } from "./result-schema.js";
 import { isPage, readEnv } from "./runtime.js";
@@ -14,14 +15,17 @@ import { isObject } from "./wire.js";
 const DEFAULT_ENDPOINT = "https://api.beta.duale.ai";
 
 export interface Config {
-  /** Reads the environment, unless the option gave it. */
-  endpoint(): string;
+  /**
+   * Reads the environment, unless the options gave both. The roots are read at the first call, which starts the
+   * encryption, and kept once accepted.
+   */
+  trust(): Promise<Trust>;
   readonly log: Logger;
   readonly credentials: CredentialProvider;
   /** The Agent that does the Tasks. Undefined for the ID of the token's service account. */
   agentId(): string | undefined;
-  /** Read at the first call, kept once accepted. */
-  trustedRoots(): Promise<TrustedRoots>;
+  /** What hosts the Tools. Null for a person, who hosts none. */
+  readonly hosting: { token(): string; readonly maxConcurrentTools: number } | null;
 }
 
 /** Throws at once for a wrong option. What comes from the environment is read, and refused, at the first call. */
@@ -30,11 +34,8 @@ export function resolveConfig(options: SDKOptions | SignInOptions | undefined): 
   const own: Record<string, unknown> = { __proto__: null, ...options };
   const isPerson = "signIn" in own;
   const names = [
-    ...(isPerson ? ["signIn", "tenantId"] : ["token"]),
-    "agentId",
-    "endpoint",
-    "trustedRootsFile",
-    "logger",
+    ...(isPerson ? ["signIn", "tenantId"] : ["token", "maxConcurrentTools"]),
+    ...["agentId", "endpoint", "trustedRootsFile", "logger"],
   ];
   checkOptions("createSdk()", options, names);
   if (options !== undefined && !isPlain(options)) {
@@ -45,18 +46,20 @@ export function resolveConfig(options: SDKOptions | SignInOptions | undefined): 
   const rootsFile = rootsFileOf(own["trustedRootsFile"]);
   const endpoint = endpointOf(own["endpoint"], rootsFile);
   const log = loggerOf(own["logger"]);
-  const trustedRoots = rootsOf(rootsFile, log);
+  const roots = rootsOf(rootsFile, log);
+  const trust = async (): Promise<Trust> => ({ endpoint: endpoint(), roots: await roots() });
   if (isPerson) {
     const person = personOf(own);
     const credentials = personCredentials(endpoint, person, log);
-    return { endpoint, log, credentials, agentId: () => person.agentId, trustedRoots };
+    return { trust, log, credentials, agentId: () => person.agentId, hosting: null };
   }
+  const token = tokenOf(own);
   return {
-    endpoint,
+    trust,
     log,
-    credentials: serviceCredentials(endpoint, tokenOf(own), log),
+    credentials: serviceCredentials(endpoint, token, log, EXCHANGE_MS),
     agentId: agentOf(own),
-    trustedRoots,
+    hosting: { token, maxConcurrentTools: slotsOf(own["maxConcurrentTools"]) },
   };
 }
 
@@ -192,6 +195,12 @@ function checkAgentId(value: unknown, name: string): string {
   );
 }
 
+function slotsOf(option: unknown): number {
+  if (option === undefined) return 100;
+  if (typeof option === "number" && Number.isSafeInteger(option) && option >= 1) return option;
+  throw new TypeError('"maxConcurrentTools" takes a whole number from 1.');
+}
+
 function personOf(own: Record<string, unknown>): SignInOptions {
   const { signIn } = own;
   if (!hasFunctions<SignIn>(signIn, ["getCredential"])) {
@@ -208,27 +217,78 @@ function personOf(own: Record<string, unknown>): SignInOptions {
 
 function loggerOf(option: unknown): Logger {
   if (option === undefined) return consoleLogger;
-  if (hasFunctions<Logger>(option, ["debug", "info", "warn", "error"])) return option;
+  if (hasFunctions<Logger>(option, ["debug", "info", "warn", "error"])) return carefulLogger(option);
   throw new TypeError('"logger" takes an object with the functions debug, info, warn and error, such as console.');
 }
 function hasFunctions<T extends object>(value: unknown, names: (keyof T)[]): value is T {
   return isObject(value) && names.every((name) => typeof Reflect.get(value, name) === "function");
 }
 
+/** One for each logger: two SDKs that share it write one line for what they share. */
+const carefulLoggers = new WeakMap<Logger, Logger>();
+/** A logger that throws ends neither a Tool Call nor the process. */
+function carefulLogger(own: Logger): Logger {
+  const known = carefulLoggers.get(own);
+  if (known !== undefined) return known;
+  const failureOf = (write: () => void): { readonly error: unknown } | undefined => {
+    try {
+      write();
+      return undefined;
+    } catch (error) {
+      return { error };
+    }
+  };
+  const write =
+    (level: keyof Logger) =>
+    (...line: Parameters<Logger["info"]>): void => {
+      const [message, details] = line;
+      const refusal = failureOf(() => {
+        own[level](...line);
+      });
+      if (refusal === undefined) return;
+      const failure =
+        details === undefined
+          ? refusal
+          : // Such as a logger that writes JSON, for an error that holds itself.
+            failureOf(() => {
+              own[level](`${message} The logger refused its error.`, refusal);
+            });
+      if (failure !== undefined) consoleLogger.error(`The logger failed on this line: ${message}`, failure);
+    };
+  const careful = { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") };
+  carefulLoggers.set(own, careful);
+  return careful;
+}
+
 /** What the SDK has to say when the developer gave no logger. */
-export const consoleLogger: Logger = {
-  // Only a logger of the developer asks for this much.
-  debug: () => undefined,
-  info: () => undefined,
-  warn(...line) {
+class ConsoleLogger implements Logger {
+  #hosts = 0;
+
+  /** Until the returned function is called, also says what each Tool Call did, for whoever runs a host. */
+  showInfo(): () => void {
+    this.#hosts += 1;
+    return () => {
+      this.#hosts -= 1;
+    };
+  }
+  debug(): void {
+    // Only a logger of the developer asks for this much.
+  }
+  info(...line: Parameters<Logger["info"]>): void {
+    // eslint-disable-next-line no-console -- this is the default logger.
+    if (this.#hosts > 0) console.info(...line);
+  }
+  warn(...line: Parameters<Logger["warn"]>): void {
     // eslint-disable-next-line no-console -- this is the default logger.
     console.warn(...line);
-  },
-  error(...line) {
+  }
+  error(...line: Parameters<Logger["error"]>): void {
     // eslint-disable-next-line no-console -- this is the default logger.
     console.error(...line);
-  },
-};
+  }
+}
+/** One for the process, which writes to one console. */
+export const consoleLogger = new ConsoleLogger();
 
 function wrong(message: string): ConfigurationError {
   return new ConfigurationError(message, {});

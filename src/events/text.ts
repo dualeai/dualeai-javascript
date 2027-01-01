@@ -21,7 +21,7 @@ export async function* textSteps(
   let text = "";
   let changed = Promise.withResolvers<undefined>();
   const ending = followTask(context, { taskId, signal: eitherSignal(left.signal, given) }, (event) => {
-    if (event.type === "tool.use" || event.generation < generation) return;
+    if (event.generation < generation) return;
     // A new attempt replaces the text of the one before.
     if (event.generation > generation) [pieces, text] = [[], ""];
     generation = event.generation;

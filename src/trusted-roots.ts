@@ -20,6 +20,8 @@ export interface TrustedRoots {
   /** Null for the roots that this version ships. Otherwise with its absolute path. */
   readonly file: RootsFile | null;
 }
+/** What a host says in place of a file: each SDK that shares it can have the same roots in another one. */
+export const FILE_OF_A_HOST: RootsFile = { setting: "the SDK", path: "the roots that the SDK trusts" };
 
 export function shippedRoots(): Promise<TrustedRoots> {
   return rootsOf(SHIPPED_ROOTS, null);
@@ -46,6 +48,17 @@ export async function fileRoots({ setting, path: given }: RootsFile): Promise<Tr
   return rootsOf(text, { setting, path });
 }
 
+/** Starts the encryption once in each thread that uses it: from bytes, or on Workers from a compiled module. */
+export async function startEncryption(): Promise<void> {
+  try {
+    await initialize(wasm);
+  } catch (cause) {
+    const message =
+      "The encryption of the SDK, which is WebAssembly, could not start. In a page, its content security policy needs 'wasm-unsafe-eval'.";
+    throw new ConfigurationError(message, { cause });
+  }
+}
+
 /** Checks the label of each block, then asks the encryption whether the text holds only roots. */
 async function rootsOf(text: string, file: RootsFile | null): Promise<TrustedRoots> {
   const labels = Array.from(text.matchAll(/-----BEGIN ([^\r\n]*?)-----/g), ([, label]) => label ?? "");
@@ -59,8 +72,7 @@ async function rootsOf(text: string, file: RootsFile | null): Promise<TrustedRoo
   if (labels.some((label) => label !== "PUBLIC KEY")) {
     throw refused(file, "holds a key that is not a root public key. Give the root public key file instead");
   }
-  // Bytes, or on Workers a compiled module. The encryption starts once for the process.
-  await initialize(wasm);
+  await startEncryption();
   if (encryptionRefuses(text)) throw refused(file, "holds a root public key that is damaged, or of another kind");
   // The encryption accepted the text, so each block is whole base64.
   const blocks = text.matchAll(/-----BEGIN PUBLIC KEY-----(.*?)-----END PUBLIC KEY-----/gs);

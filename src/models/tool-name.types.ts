@@ -1,6 +1,6 @@
 // Auto-generated from JSON schemas
 // ⚠️ Never edit manually
 /**
- * Short model-facing Tool name controlled by Duale AI.
+ * Name of a Tool.
  */
 export type ToolName = string;

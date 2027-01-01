@@ -10,9 +10,11 @@ import {
   ResultValidationError,
   TaskFailedError,
   TaskStoppedError,
+  TryAnotherHost,
 } from "dualeai";
 import { createMockSdk, type MockTask } from "dualeai/testing";
 import { z } from "zod";
+import { block, completed, LiveTask, timestamp } from "./support/live-task.ts";
 import { startPlatform, TASKS } from "./support/platform.ts";
 import { problem, quickSdk, timersLeft } from "./support/shared.ts";
 
@@ -36,9 +38,20 @@ function declareStock(sdk: DualeAISDK, count: (sku: string, taskId: string) => u
 /** What a customer writes: one Task that calls a Tool, then one that fails. The mock and the platform must agree on it. */
 async function scenario(given: DualeAISDK) {
   await using sdk = given;
-  declareStock(sdk, (sku) => ({ sku, available: 8 }));
+  /** What Duale AI records of a Task: its status, why it failed, and its cost. */
+  const recorded = async (taskId: string) => {
+    const outcome = await sdk.openTask(taskId).status();
+    return [outcome?.status, outcome?.errorCode, await sdk.openTask(taskId).llmCost()];
+  };
+  let during: unknown;
+  declareStock(sdk, async (sku, taskId) => {
+    during = await recorded(taskId);
+    return { sku, available: 8 };
+  });
   const task = await sdk.ask("Can we ship 12 units of sku-1?", { taskId: "order-1042", result: Shipping });
   assert.deepEqual(await task.result(), { canShip: false, reason: "8 left" });
+  assert.deepEqual(during, ["running", null, { byCurrency: { USD: 0.1 } }]);
+  assert.deepEqual(await recorded("order-1042"), ["completed", null, { byCurrency: { USD: 0.3 } }]);
   const other = await sdk.ask("Can we ship 3?", { taskId: "order-1043" });
   await assert.rejects(other.result(), (error) => {
     assert.ok(error instanceof TaskFailedError);
@@ -46,6 +59,7 @@ async function scenario(given: DualeAISDK) {
     assert.deepEqual([code, retryable, taskId], ["BILLING_LIMIT_EXCEEDED", false, "order-1043"]);
     return true;
   });
+  assert.deepEqual(await recorded("order-1043"), ["failed", "BILLING_LIMIT_EXCEEDED", null]);
 }
 
 describe("one scenario", () => {
@@ -53,7 +67,9 @@ describe("one scenario", () => {
     scenario(
       createMockSdk(async (task) => {
         if (task.taskId === "order-1043") task.fail("BILLING_LIMIT_EXCEEDED");
+        task.addLlmCost("USD", 0.1);
         const { available } = await task.callTool<{ available: number }>("lookup_stock", { sku: "sku-1" });
+        task.addLlmCost("USD", 0.2);
         return { canShip: available >= 12, reason: `${available} left` };
       }),
     ));
@@ -63,35 +79,46 @@ describe("one scenario", () => {
     try {
       // Duale AI accepts a clock that is at most 30 seconds ahead.
       platform.clockSkew(20_000);
-      const time = (ms: number) => new Date(Date.now() - 20_000 + ms).toISOString();
-      const event = (id: number, type: string, data: object) =>
-        `id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({ type, timestamp: time(0), ...data })}\n\n`;
-      const answered = Promise.withResolvers<unknown>();
-      platform.on("http-bridge", "POST", /registration$/, () => ({ status: 202 }));
+      const task = new LiveTask();
+      let read: unknown;
       platform.on("http-bridge", "POST", TASKS, ({ body }) => {
-        if ((body as { type: string }).type === "tool_results") answered.resolve(body);
+        const { task_id: taskId } = body as { task_id: string };
+        if (taskId === "order-1042") {
+          const call = platform.toolCalls.call(taskId, { limitMs: 5_000 });
+          void call.result().then((result) => {
+            read = result;
+            task.send(completed(null, { canShip: false, reason: "8 left" }));
+          });
+        }
         return { status: 202 };
       });
-      platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => ({
-        events: (async function* () {
-          const call = { tool_call_id: "call-a", name: "lookup_stock", input: { sku: "sku-1" } };
-          yield event(1, "tool.use", { ...call, deadline_at: time(5_000) });
-          await answered.promise;
-          const result = { completion: null, validated_data: { canShip: false, reason: "8 left" } };
-          yield event(2, "task.completed", { result });
-        })(),
-      }));
+      platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => task.answer);
       const data = { ...problem(429, "BILLING_LIMIT_EXCEEDED", "Reload the wallet."), retryable: false };
-      platform.on("http-bridge", "GET", `${TASKS}/order-1043`, () => ({
-        events: [event(1, "task.error", { data })],
-      }));
-
-      await scenario(quickSdk(platform, {}));
-      assert.deepEqual(await answered.promise, {
-        type: "tool_results",
-        task_id: "order-1042",
-        tool_results: [{ type: "success", tool_call_id: "call-a", output: { sku: "sku-1", available: 8 } }],
+      const failed = block({ type: "task.error", timestamp, data }, 0);
+      platform.on("http-bridge", "GET", `${TASKS}/order-1043`, () => ({ events: [failed] }));
+      const running = { status: "running", public_error_code: null, started_at: timestamp, ended_at: null };
+      const ended = { ...running, status: "completed", ended_at: timestamp };
+      const refused = { ...ended, status: "failed", public_error_code: "BILLING_LIMIT_EXCEEDED", started_at: null };
+      // The SDK reads neither of these two.
+      const unread = { task_time_seconds: null, observed_at: timestamp };
+      platform.on("analytics", "GET", /\/tasks\/order-1042\/status/, () => {
+        return { status: 200, json: { ...(read === undefined ? running : ended), ...unread } };
       });
+      platform.on("analytics", "GET", /\/tasks\/order-1043\/status/, () => ({
+        status: 200,
+        json: { ...refused, ...unread },
+      }));
+      platform.on("analytics", "POST", /\/task-llm-costs$/, ({ body }) => {
+        const [asked] = (body as { tasks: { task_id: string }[] }).tasks;
+        const cost = { currency: "USD", total_cost: read === undefined ? 0.1 : 0.3, categories: [] };
+        const entry =
+          asked?.task_id === "order-1042"
+            ? { result: "found", task: asked, cost_by_currency: [cost] }
+            : { result: "not_found", task: asked };
+        return { status: 200, json: { tasks: [entry] } };
+      });
+      await scenario(quickSdk(platform, {}));
+      assert.deepEqual(read, { type: "success", output: { sku: "sku-1", available: 8 } });
     } finally {
       await platform.stop();
     }
@@ -470,13 +497,118 @@ describe("callTool()", () => {
   it("checks the input before it calls the function", async () => {
     const answer = await read({ sku: 1 }, () => assert.fail("The function ran."));
     assert.ok(answer instanceof Error);
-    assert.match(answer.message, /input: "sku"/);
+    assert.equal(answer.message, 'RefusedInput: "sku": Invalid input: expected string, received number');
   });
 
   it("refuses a Tool that this SDK does not declare, and names those that it does", async () => {
     const sdk = createMockSdk((task) => task.callTool("lookup_stocks", {}));
     declareStock(sdk, () => 8);
     await assert.rejects((await sdk.ask("Look.")).result(), /"lookup_stocks".*lookup_stock\./);
+  });
+});
+
+describe("the Tools without an Agent", () => {
+  const lookup = {
+    name: "lookup_stock",
+    description: "Return the units available for one product.",
+    inputSchema: z.object({ sku: z.string() }),
+    timeoutMs: 60_000,
+  };
+
+  it("run by hand, for the Task and the person that the test names", async () => {
+    const sdk = createMockSdk();
+    const starters: string[] = [];
+    const taskIds: string[] = [];
+    sdk.tool(lookup, ({ sku }, { startedBy, taskId }) => {
+      starters.push(startedBy.id);
+      taskIds.push(taskId);
+      return { sku, at: new Date(0) };
+    });
+    // A model writes JSON, which has no such field.
+    const input = { sku: "sku-1", count: undefined };
+    const answer = await sdk.callTool<{ at: string }>("lookup_stock", input);
+    assert.equal(answer.at, "1970-01-01T00:00:00.000Z");
+    const startedBy = { id: "user:00000000-0000-4000-8000-000000000001" };
+    await sdk.callTool("lookup_stock", input, { startedBy });
+    await sdk.callTool("lookup_stock", input, { taskId: "order-1042" });
+    const account = "service_account:mock-account";
+    assert.deepEqual(starters, [account, startedBy.id, account]);
+    // A new one for each call that names none.
+    assert.equal(taskIds.pop(), "order-1042");
+    assert.equal(new Set(taskIds).size, 2);
+    await assert.rejects(sdk.callTool("lookup_stock", input, { taskId: "order 1042" }), {
+      name: "TypeError",
+      message: 'callTool() takes a "taskId" of 10 to 128 letters, digits, "_" or "-".',
+    });
+  });
+
+  it("are there to read, as the model reads them", () => {
+    const sdk = createMockSdk();
+    assert.deepEqual(sdk.tools, []);
+    sdk.tool(lookup, () => 8);
+    const parameters = {
+      type: "object",
+      properties: { sku: { type: "string" } },
+      required: ["sku"],
+      additionalProperties: false,
+    };
+    assert.deepEqual(sdk.tools, [{ name: lookup.name, description: lookup.description, parameters }]);
+  });
+
+  it("give the error of the function as the cause, and a TryAnotherHost as it is", async () => {
+    const sdk = createMockSdk();
+    const [fault, moves] = [new RangeError("Only 3 units are left"), new TryAnotherHost("The disk is full")];
+    sdk.tool(lookup, ({ sku }) => {
+      throw sku === "sku-1" ? fault : moves;
+    });
+    await assert.rejects(sdk.callTool("lookup_stock", { sku: "sku-1" }), (error) => {
+      assert.ok(error instanceof Error);
+      assert.deepEqual([error.message, error.cause], ["RangeError: Only 3 units are left", fault]);
+      return true;
+    });
+    await assert.rejects(sdk.callTool("lookup_stock", { sku: "sku-2" }), (error) => error === moves);
+  });
+
+  it("refuse a result that Duale AI refuses", async () => {
+    const sdk = createMockSdk();
+    sdk.tool(lookup, () => "x".repeat(1_048_577));
+    await assert.rejects(sdk.callTool("lookup_stock", { sku: "sku-1" }), {
+      message:
+        'The function "lookup_stock" ran, but its result has 1,048,577 characters, and a Tool returns at most 1,048,576.',
+    });
+  });
+
+  it("end at their time limit, and the signal of the function says so", async () => {
+    const sdk = createMockSdk();
+    const reasons: unknown[] = [];
+    sdk.tool({ ...lookup, timeoutMs: 500 }, async (_input, { signal, remainingMs }) => {
+      assert.ok(remainingMs() <= 500);
+      await new Promise((resolve) => {
+        signal.addEventListener("abort", resolve);
+      });
+      reasons.push(signal.reason);
+    });
+    await assert.rejects(sdk.callTool("lookup_stock", { sku: "sku-1" }), {
+      message: "TimeoutError: The function gave no answer in time.",
+    });
+    assert.ok(reasons[0] instanceof DOMException && reasons[0].name === "TimeoutError");
+  });
+
+  it("are served until close(), and nothing else runs", async () => {
+    const sdk = createMockSdk();
+    await assert.rejects(sdk.serveTools(), { name: "ConfigurationError", message: /no Tool to serve/ });
+    const answer = Promise.withResolvers<number>();
+    sdk.tool(lookup, () => answer.promise);
+    const serving = sdk.serveTools();
+    assert.throws(() => sdk.tool({ ...lookup, name: "other" }, () => 8), /declared after serveTools\(\)/);
+    await assert.rejects(sdk.ask("Look."), /This createMockSdk\(\) has no Agent/);
+    const running = sdk.callTool("lookup_stock", { sku: "sku-1" });
+    const closing = sdk.close();
+    await serving;
+    answer.resolve(8);
+    assert.deepEqual(await running, { result: 8 });
+    await closing;
+    await assert.rejects(sdk.serveTools(), DualeAIConnectionError);
   });
 });
 

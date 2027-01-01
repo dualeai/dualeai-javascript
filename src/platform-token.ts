@@ -3,14 +3,14 @@
 // platform token: both sides compute it from the public keys that they give each other.
 import { DualeAIAuthError } from "./exceptions.js";
 import { abortable, answerError, parseJson, problemOf, settlesWithin } from "./events/client.js";
-import { challenge, fromHex, outerFailure, platformFetch } from "./events/http-transport.js";
+import { challenge, fromHex, platformFetch, refusedOutside } from "./events/http-transport.js";
 import { platformTokenPlatformTokenIssueResponseSchema } from "./models/platform-token.zod.js";
 import { onWorkers } from "./runtime.js";
 import type { Logger, SignInCredential, SignInOptions } from "./types.js";
 import { readWire, toHex } from "./wire.js";
 
 /** What encrypts a request, and who it speaks for. SDK objects with different Agents share it, so it names none. */
-interface PlatformToken {
+export interface PlatformToken {
   /** Names the token in each request. It is public. */
   readonly pskId: string;
   readonly psk: string;
@@ -29,7 +29,7 @@ export interface CredentialProvider {
 /** Two tries that nothing asks for, a renewal before the end or one after a refusal, are at least this far apart. */
 const PAUSE_MS = 60_000;
 /** For one exchange, which can outlive the calls that wait for it. A person can have to sign in again. */
-const EXCHANGE_MS = 60_000;
+export const EXCHANGE_MS = 60_000;
 /** The longest that a call waits for a renewal while its token still holds. */
 const RENEWAL_MS = 5_000;
 
@@ -69,12 +69,18 @@ function serviceShelf(endpoint: string, token: string): Shelf {
   return shelf;
 }
 
-/** The credential of a service token. `token` throws when there is none that can be used. */
-export function serviceCredentials(endpoint: () => string, token: () => string, log: Logger): CredentialProvider {
+/** The credential of a service token. `token` throws when there is none that can be used. `exchangeMs`: for one exchange. */
+export function serviceCredentials(
+  endpoint: () => string,
+  token: () => string,
+  log: Logger,
+  exchangeMs: number,
+): CredentialProvider {
   return provider(
     () => serviceShelf(endpoint(), token()),
     log,
     (signal) => issue(endpoint(), signal, undefined, () => Promise.resolve({ authorization: `Bearer ${token()}` })),
+    exchangeMs,
   );
 }
 
@@ -111,6 +117,7 @@ export function personCredentials(
         }
       });
     },
+    EXCHANGE_MS,
   );
 }
 
@@ -118,6 +125,7 @@ function provider(
   shelfOf: () => Shelf,
   log: Logger,
   start: (signal: AbortSignal) => Promise<Held>,
+  exchangeMs: number,
 ): CredentialProvider {
   return {
     async get(signal) {
@@ -128,7 +136,7 @@ function provider(
       if (holds && (now < held.renewAt || performance.now() < shelf.renewalPausedUntil)) return held.token;
       shelf.renewalPausedUntil = performance.now() + PAUSE_MS;
       try {
-        const renewal = renew(shelf, start, signal);
+        const renewal = renew(shelf, start, exchangeMs, signal);
         // The exchange goes on without this call, for the next ones.
         if (holds && !(await settlesWithin(renewal, RENEWAL_MS))) {
           throw new DOMException("The renewal takes too long.", "TimeoutError");
@@ -157,11 +165,16 @@ function provider(
 }
 
 /** The calls that need a token at the same time share one exchange, which goes on when one of them is given up. */
-async function renew(shelf: Shelf, start: (signal: AbortSignal) => Promise<Held>, signal: AbortSignal): Promise<Held> {
+async function renew(
+  shelf: Shelf,
+  start: (signal: AbortSignal) => Promise<Held>,
+  exchangeMs: number,
+  signal: AbortSignal,
+): Promise<Held> {
   // On Workers, a request cannot wait for the connection of another request.
   if (onWorkers()) return (shelf.held = await abortable(start(signal), signal));
   if (shelf.exchange === undefined) {
-    const limit = AbortSignal.timeout(EXCHANGE_MS);
+    const limit = AbortSignal.timeout(exchangeMs);
     shelf.exchange = abortable(start(limit), limit)
       .then((held) => (shelf.held = held))
       .finally(() => (shelf.exchange = undefined));
@@ -227,7 +240,7 @@ async function derivePsk(privateKey: CryptoKey, issuerPublicKey: string): Promis
 async function exchangeFailure(response: Response): Promise<Error> {
   const problem = problemOf(await response.text());
   // Without a text of Duale AI, its status says all.
-  if (problem === null) return outerFailure(response.status);
+  if (problem === null) return refusedOutside(response);
   const error = answerError(response.status, problem);
   if (!challenge(response).includes("invalid_dpop_proof")) return error;
   // Duale AI names the field of the proof that is wrong, such as `htu`, and not the function that wrote it.

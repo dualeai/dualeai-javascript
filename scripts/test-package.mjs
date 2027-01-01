@@ -37,6 +37,7 @@ try {
     `const assert = require("node:assert/strict");
 const { createSdk, VERSION } = require("dualeai");
 const { createMockSdk } = require("dualeai/testing");
+const { z } = require("zod");
 
 // The platform is on this computer: it reads https://platform.test/… as /platform.test/…
 const realFetch = fetch;
@@ -49,6 +50,16 @@ async function main() {
     assert.equal(await task.result(), "Acme");
     await sdk.close();
   }
+  // The thread that serves Tools starts from the archive too. Nothing listens at this address.
+  const warn = (line) => {
+    assert.match(line, /^Duale AI cannot be reached at https:.+ Trying again\\.$/);
+    process.exit();
+  };
+  const logger = { debug() {}, info() {}, warn, error: assert.fail };
+  const sdk = createSdk({ endpoint: "https://127.0.0.1:65535", logger });
+  const tool = { name: "ping", description: "Answer.", inputSchema: z.object({}), timeoutMs: 1_000 };
+  sdk.tool(tool, () => "pong");
+  await sdk.serveTools();
 }
 main();
 `,

@@ -16,6 +16,7 @@ import type {
   TaskLLMCost,
   TaskOptions,
   TaskOutcome,
+  ToolContext,
 } from "dualeai";
 import * as v from "valibot";
 import { z } from "zod";
@@ -194,6 +195,31 @@ export async function missingValues(maybe: {
   const base: TaskOptions = { priority: "fast" };
   const task = await sdk.ask("x", { ...base, result: Decision, streaming: false });
   exactly<Decided>()(await task.result());
+}
+/** One check that several Tools share. */
+export async function sharedCheck(): Promise<void> {
+  const onlyStaff =
+    <Input>(run: (input: Input, context: ToolContext) => Promise<string>) =>
+    (input: Input, context: ToolContext) =>
+      context.startedBy.id === "service_account:intranet" ? run(input, context) : "Refused: ask from the intranet.";
+  const options = { description: "x", timeoutMs: 30_000 };
+  const read = sdk.tool(
+    { ...options, name: "read_order", inputSchema: z.object({ orderId: z.string() }) },
+    onlyStaff(async ({ orderId }) => Promise.resolve(orderId)),
+  );
+  sdk.tool(
+    { ...options, name: "refund", inputSchema: z.object({ units: z.number() }) },
+    onlyStaff(async ({ units }) => Promise.resolve(units.toFixed())),
+  );
+  const context: ToolContext = {
+    signal: new AbortController().signal,
+    remainingMs: () => 30_000,
+    taskId,
+    toolCallId: "0f",
+    startedBy: { id: "service_account:intranet" },
+    correctedBy: [],
+  };
+  exactly<string>()(await read({ orderId: "1042" }, context));
 }
 /** A function of the developer that takes any schema. */
 export async function wrapped<S extends Schema>(schema: S, options: CallOptions): Promise<InferResult<S>> {

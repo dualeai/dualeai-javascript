@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 import { resolveConfig } from "../dist/config.js";
-import type { Context, Timing } from "../dist/context.js";
+import { Context, type Timing, TIMING } from "../dist/context.js";
 import { abortable, call, followTask, wait } from "../dist/events/client.js";
 import type { CallSettings } from "../dist/events/client.js";
 import { httpTransport } from "../dist/events/http-transport.js";
@@ -21,34 +21,34 @@ const timing: Timing = {
   crowdedWaitMs: 1,
   documentPollMs: 1,
   stepMs: 1,
-  offerMs: 1,
   closeMs: 1,
+  heldMs: 1,
+  host: TIMING.host,
 };
 const tooManyCalls = () => assert.fail("one request too many");
 
 /** An SDK whose platform gives these answers, one for each request. */
 function sdk(answers: ((signal: AbortSignal) => Response | Promise<Response>)[], waits: Partial<Timing> = {}) {
   const requests: OutgoingRequest[] = [];
-  const closing = new AbortController();
   const transport: Transport = {
     async send(_service, request, signal) {
       requests.push(request({ tenantId: "acme", agentId: "stock-desk" }));
       return (answers[requests.length - 1] ?? tooManyCalls)(signal);
     },
     put: tooManyCalls,
-    now: Date.now,
+    prepare: () => Promise.resolve(),
     close: () => undefined,
   };
   const lines: string[] = [];
   const write = (level: string) => () => void lines.push(level);
   const log = { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") };
-  const context: Context = { transport, log, timing: { ...timing, ...waits }, closed: closing.signal };
+  const context = new Context({ transport, log, timing: { ...timing, ...waits } });
   return {
     context,
     requests,
     lines,
-    close: (reason: unknown) => {
-      closing.abort(reason);
+    close: (error: DualeAIError) => {
+      context.close(error);
     },
   };
 }
@@ -253,23 +253,6 @@ describe("call", () => {
     });
   });
 
-  it("tries for as long as the failure can pass when nobody waits, and warns once of a long outage", async () => {
-    const outage = Array.from({ length: timing.attempts * 3 }, () => unreachable);
-    const late = problem(503, "SERVICE_UNAVAILABLE", { retry_after_seconds: 3_600 });
-    const { context, requests, lines } = sdk([...outage, late, json(200, 1)]);
-    await onClock(async (waits) => {
-      assert.equal(await call(context, "http-bridge", post, settings({ patient: true })), 1);
-      assert.equal(waits.map(inSeconds).at(-1), 3_600);
-    });
-    assert.equal(requests.length, outage.length + 2);
-    assert.deepEqual(
-      lines.filter((level) => level !== "info"),
-      ["warn"],
-    );
-    const refused = sdk([unreachable, problem(403, "AUTHORIZATION_FAILED")]);
-    await failure(call(refused.context, "http-bridge", post, settings({ patient: true })), DualeAIAuthError);
-  });
-
   it("throws at once when the wait is too long, and says how long", async () => {
     const { context, requests } = sdk([problem(429, "RATE_LIMIT_EXCEEDED", { retry_after_seconds: 3_600 })]);
     const error = await failure(call(context, "http-bridge", post, settings()), DualeAIConnectionError);
@@ -297,11 +280,11 @@ describe("call", () => {
 
   it("gives each Task its own error when several calls fail for one reason", async () => {
     const shared = new DualeAIAuthError("The token is refused.", {});
-    const { context } = sdk([]);
-    const fails: Context = { ...context, transport: { ...context.transport, send: () => Promise.reject(shared) } };
+    const fails = () => Promise.reject(shared);
+    const { context } = sdk([fails, fails]);
     const ids = ["order-1-attempt-1", "order-2-attempt-1"];
     const calls = ids.map((id) =>
-      failure(call(fails, "http-bridge", post, settings({ taskId: id })), DualeAIAuthError),
+      failure(call(context, "http-bridge", post, settings({ taskId: id })), DualeAIAuthError),
     );
     assert.deepEqual(
       (await Promise.all(calls)).map((error) => error.taskId),
@@ -455,7 +438,8 @@ describe("the events of a Task", () => {
     ];
     platform.on("http-bridge", "GET", `${TASKS}/${taskId}`, () => answers.shift() ?? tooManyCalls());
     const events: TaskEvent[] = [];
-    const end = await followTask({ ...sdk([]).context, transport }, { taskId, signal: undefined }, (event) => {
+    const { timing, log } = sdk([]).context;
+    const end = await followTask(new Context({ transport, timing, log }), { taskId, signal: undefined }, (event) => {
       events.push(event);
       arrived.resolve(undefined);
     });

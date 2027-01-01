@@ -6,5 +6,5 @@
     "noEmit": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["tests/**/*.ts", "examples/**/*.ts"]
+  "include": ["tests/**/*.ts", "examples/**/*.ts", "src/hpke-http.d.ts"]
 }

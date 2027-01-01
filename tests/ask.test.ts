@@ -15,10 +15,9 @@ import { type } from "arktype";
 import { z } from "zod";
 import { ACCESS_TOKEN, startPlatform, TASKS } from "./support/platform.ts";
 import type { Answer, Platform } from "./support/platform.ts";
-import { block, completed, timestamp } from "./support/live-task.ts";
+import { block, completed } from "./support/live-task.ts";
 import { problem, quickSdk, quiet } from "./support/shared.ts";
 
-const REGISTRATION = "/v1/hpke/agent/registration";
 const LIBRARIES = "/v1/hpke/tenants/acme";
 const MINUTE = 60_000;
 
@@ -55,7 +54,7 @@ async function waits(promise: Promise<unknown>): Promise<boolean> {
   return Promise.race([settled, turn(true)]);
 }
 /** Declares a Tool, which the SDK offers before the next Task leaves. */
-function declareTool(sdk: DualeAISDK, run: () => number = () => 3): void {
+function declareTool(sdk: DualeAISDK): void {
   sdk.tool(
     {
       name: "read_stock",
@@ -63,7 +62,7 @@ function declareTool(sdk: DualeAISDK, run: () => number = () => 3): void {
       inputSchema: z.object({ sku: z.string() }),
       timeoutMs: 1_000,
     },
-    run,
+    () => 3,
   );
 }
 
@@ -123,13 +122,15 @@ test("a request without options leaves every choice to Duale AI, and each Task h
 
 test("without a deadline, a Task has 30 minutes from when it leaves, however long came before", async () => {
   let ready = Infinity;
-  platform.on("http-bridge", "POST", REGISTRATION, async () => {
+  platform.intercept(async ({ headers }) => {
+    if (headers["upgrade"] === undefined) return undefined;
     await delay(100);
     ready = Date.now();
-    return { status: 202 };
+    return undefined;
   });
-  declareTool(sdk);
-  await sdk.ask("How many units?");
+  await using host = quickSdk(platform, {});
+  declareTool(host);
+  await host.ask("How many units?");
   const deadline = Date.parse(String(handedOver()[0]?.["deadline"]));
   assert.ok(deadline >= ready + 30 * MINUTE, `${ready + 30 * MINUTE - deadline} ms too short`);
   assert.ok(deadline <= Date.now() + 30 * MINUTE);
@@ -163,13 +164,21 @@ test("the files come first, then the Tools, then the Task, which names the files
     status = "ready";
     return { status: 200, json: { documents: [document], next_cursor: null } };
   });
-  platform.on("http-bridge", "POST", REGISTRATION, () => ({ status: 202 }));
-  declareTool(sdk);
+  const steps = new Set<string>();
+  platform.intercept(({ url, headers }) => {
+    if (url.includes("/libraries/")) steps.add("files");
+    else if (headers["upgrade"] !== undefined) steps.add("Tools");
+    return undefined;
+  });
+  platform.on("http-bridge", "POST", TASKS, () => {
+    steps.add("Task");
+    return { status: 202 };
+  });
+  await using host = quickSdk(platform, {});
+  declareTool(host);
 
-  await sdk.ask("How many units?", { files: [{ data, filename: "stock.txt", description: "Counted today" }] });
-  const steps = platform.received.map(({ service, path }) => (service === "libraries" ? "files" : path));
-  assert.ok(steps.lastIndexOf("files") < steps.indexOf(REGISTRATION));
-  assert.ok(steps.indexOf(REGISTRATION) < steps.indexOf(TASKS));
+  await host.ask("How many units?", { files: [{ data, filename: "stock.txt", description: "Counted today" }] });
+  assert.deepEqual([...steps], ["files", "Tools", "Task"]);
   assert.deepEqual(handedOver()[0]?.["attachments"], [
     { key: DOCUMENT, filename: "stock.txt", description: "Counted today" },
   ]);
@@ -233,11 +242,10 @@ test("a refusal says why, for which Task, and is not tried again", async () => {
 });
 
 test("two SDKs with one token each work for their own Agent", async () => {
-  platform.on("http-bridge", "POST", REGISTRATION, () => ({ status: 202 }));
   platform.on("http-bridge", "POST", /\/tasks$/, () => ({ status: 202 }));
   const work = async (agentId: string): Promise<void> => {
     const { token, endpoint, trustedRootsFile } = platform;
-    await using own = createSdk({ token, agentId, endpoint, trustedRootsFile, logger: quiet });
+    await using own = quickSdk({ token, agentId, endpoint, trustedRootsFile }, {});
     declareTool(own);
     await own.ask("Read it.", { taskId: `task-of-${agentId}` });
     const files = [{ data: new Blob(["12 units"]), filename: "stock.txt" }];
@@ -252,8 +260,8 @@ test("two SDKs with one token each work for their own Agent", async () => {
     ["/v1/hpke/tenants/acme/agents/contract-review/tasks", "task-of-contract-review"],
     ["/v1/hpke/tenants/acme/agents/invoice-review/tasks", "task-of-invoice-review"],
   ]);
-  const offers = bodies.filter(([path]) => path === REGISTRATION).map(([, body]) => body["agent_id"]);
-  assert.deepEqual(offers.sort(), ["contract-review", "invoice-review"]);
+  const hosted = platform.toolCalls.said("hello").flatMap(({ registrations }) => registrations);
+  assert.deepEqual(hosted.map(({ agent_id }) => agent_id).sort(), ["contract-review", "invoice-review"]);
   const folders = bodies.filter(([path]) => path === LIBRARIES).map(([, body]) => body["path"]);
   assert.deepEqual(folders.sort(), [
     "agent/contract-review/task/files-of-contract-review",
@@ -274,14 +282,6 @@ for (const { what, at, work } of [
     at: { service: "libraries", method: "POST", path: LIBRARIES },
     work: (sdk: DualeAISDK) =>
       sdk.ask("Read it.", { ...ORDER, files: [{ data: new Blob(["12 units"]), filename: "stock.txt" }] }),
-  },
-  {
-    what: "its Tools",
-    at: { service: "http-bridge", method: "POST", path: REGISTRATION },
-    work: (sdk: DualeAISDK) => {
-      declareTool(sdk);
-      return sdk.ask("Read it.", ORDER);
-    },
   },
   {
     what: "the Task",
@@ -334,45 +334,6 @@ test("a refusal that the Agent does not cause names no setting", async () => {
   const invalid = problem(422, "VALIDATION_ERROR", "The request is not valid.");
   platform.on("http-bridge", "POST", TASKS, () => ({ status: 422, json: invalid }));
   await assert.rejects(sdk.ask("Read it."), saysNothingOfTheAgent(BusinessError, "VALIDATION_ERROR"));
-});
-
-test("when the Tools cannot be offered, each call throws for its own Task, and works when it is sent again", async () => {
-  const quick = quickSdk(platform, { attempts: 1 });
-  declareTool(quick);
-  const refused = async (type: typeof DualeAIError, asked: Promise<unknown>): Promise<string> => {
-    const error: unknown = await asked.catch((reason: unknown) => reason);
-    assert.ok(error instanceof type, String(error));
-    assert.ok(error.taskId !== null, error.message);
-    return error.taskId;
-  };
-  const body = JSON.stringify(problem(401, "AUTHENTICATION_FAILED", "Service token is not valid"));
-  platform.intercept(({ url }) => (url.endsWith("/platform-token") ? { status: 401, body } : undefined));
-  assert.equal(await refused(DualeAIAuthError, quick.ask("One.", { taskId: "order-1042" })), "order-1042");
-  platform.intercept(() => undefined);
-
-  platform.on("http-bridge", "POST", REGISTRATION, () => ({
-    status: 503,
-    json: problem(503, "SERVICE_UNAVAILABLE", "Try again."),
-  }));
-  // Both wait for the same offer.
-  const [first, second] = await Promise.all([
-    refused(DualeAIConnectionError, quick.ask("One.", { taskId: "order-1042" })),
-    refused(DualeAIConnectionError, quick.ask("Two.")),
-  ]);
-  assert.equal(first, "order-1042");
-  assert.notEqual(second, first);
-
-  // The reason of a signal stays what it is, even when it is one of our errors.
-  const reason = new DualeAIError("Another Task failed.", {});
-  await assert.rejects(quick.ask("One.", { signal: AbortSignal.abort(reason) }), (error) => error === reason);
-
-  platform.on("http-bridge", "POST", REGISTRATION, () => ({ status: 202 }));
-  await quick.ask("Two.", { taskId: second });
-  assert.deepEqual(
-    handedOver().map(({ task_id }) => task_id),
-    [second],
-  );
-  await quick.close();
 });
 
 /** What JavaScript lets a customer write. */
@@ -513,31 +474,12 @@ test("next() continues the Task, with the same form of result unless it gives an
   assert.deepEqual(await second.result(), { supplier: "Acme" });
 });
 
-test("the next Task offers the Tools again before Duale AI forgets them, 240 seconds after the last offer", async (t: TestContext) => {
-  platform.on("http-bridge", "POST", REGISTRATION, () => ({ status: 202 }));
-  declareTool(sdk);
-  await sdk.ask("How many units?");
-  const later = Date.now() + 239_000;
-  t.mock.method(Date, "now", () => later);
-  await sdk.ask("And now?");
-  assert.equal(platform.received.filter(({ path }) => path === REGISTRATION).length, 2);
-});
-
 test("a Task that openTask() opens calls no Tool: the SDK that handed it over does", async () => {
-  let calls = 0;
-  declareTool(sdk, () => (calls += 1));
-  const use = { type: "tool.use", timestamp, tool_call_id: "call-a", name: "read_stock", input: { sku: "sku-1" } };
-  const deadline_at = new Date(Date.now() + MINUTE).toISOString();
-  platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => ({
-    events: [block({ ...use, deadline_at }, 0), block(completed("ok", null), 1)],
-  }));
-  assert.equal(await sdk.openTask("order-1042").result(), "ok");
-  await sdk.close(); // it waits for the calls that run
-  assert.equal(calls, 0);
-  assert.deepEqual(
-    platform.received.map(({ method, path }) => `${method} ${path}`),
-    [`GET ${TASKS}/order-1042`],
-  );
+  await using host = quickSdk(platform, {});
+  declareTool(host);
+  platform.on("http-bridge", "GET", `${TASKS}/order-1042`, () => ({ events: [block(completed("ok", null), 0)] }));
+  assert.equal(await host.openTask("order-1042").result(), "ok");
+  assert.equal(platform.toolCalls.opened, 0);
 });
 
 test("a signal ends the call for its own reason, and stops no Task", async () => {

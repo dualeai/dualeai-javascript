@@ -65,7 +65,11 @@ export class BusinessError extends DualeAIError {}
  * machine.
  */
 export class DualeAIConnectionError extends DualeAIError {}
-/** A setting is missing or refused, or the SDK cannot trust or read the key of the endpoint. */
+/**
+ * A setting is missing or refused, such as the token, or the SDK cannot trust or read the key of the endpoint. Tools that
+ * cannot be served throw it too: `serveTools()` finds none, runs already, or is not on Node or Bun, or they are too large
+ * together.
+ */
 export class ConfigurationError extends DualeAIError {}
 /**
  * The Task failed, and `code` says why. It never runs again: use a new `taskId`, or continue it with `next()`, unless it
@@ -123,6 +127,13 @@ export class LibraryUploadError extends DualeAIError {
   }
 }
 
+/**
+ * Throw it from the function of a Tool, before the function changes anything, when this process cannot do the work, such
+ * as when its database does not answer: another host gets the call, or this one again after 5 seconds. The log of this
+ * process keeps the message and the `cause`, which the model never reads.
+ */
+export class TryAnotherHost extends Error {}
+
 // Each `name` comes from a key: a tool that shortens names changes those of the classes, and keeps keys.
 for (const [name, type] of Object.entries({
   DualeAIError,
@@ -134,6 +145,7 @@ for (const [name, type] of Object.entries({
   TaskStoppedError,
   ResultValidationError,
   LibraryUploadError,
+  TryAnotherHost,
 })) {
   Object.defineProperty(type.prototype, "name", { value: name, configurable: true, writable: true });
 }

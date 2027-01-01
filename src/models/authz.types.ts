@@ -47,8 +47,6 @@ export type AuthzPermissionAction =
   | "agent:create"
   | "agent:create_task"
   | "agent:delete"
-  | "agent:deregister_process"
-  | "agent:heartbeat"
   | "agent:manage_tools"
   | "agent:read"
   | "agent:read_task"

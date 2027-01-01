@@ -155,7 +155,7 @@ export const authzAuthzPermissionActionSchema = z
     z.literal("agent:continue_task").meta({
       title: "Continue a Task",
       description:
-        "Posts Tool Results into a running Task, or starts a continuation Task. A continuation Task inherits its parent Task's history and runs under the parent's Agent Identity. Each request answers with an event stream: posting Tool Results answers with the running Task's stream, and starting a continuation answers with the new Task's stream. Each stream needs `agent:read_task` on its Task. Starting a continuation also needs `agent:read_task` on its parent.",
+        "Starts a continuation Task, which inherits its parent Task's history and runs under the parent's Agent Identity. It also needs `agent:read_task` on the parent, and on the new Task to read its events.",
     }),
     z.literal("agent:create").meta({
       title: "Create an Agent Identity",
@@ -164,19 +164,11 @@ export const authzAuthzPermissionActionSchema = z
     z.literal("agent:create_task").meta({
       title: "Create a Task",
       description:
-        "Starts a Task on an Agent Identity. The request answers with the new Task's event stream, so it also needs `agent:read_task` on that Task.",
+        "Starts a Task on an Agent Identity. Reading the new Task's events also needs `agent:read_task` on that Task.",
     }),
     z.literal("agent:delete").meta({
       title: "Delete an Agent Identity",
       description: "Deletes an Agent Identity with its supplied service account, and recovers a deleted one.",
-    }),
-    z.literal("agent:deregister_process").meta({
-      title: "Deregister an SDK process",
-      description: "Reports that one SDK process is shutting down.",
-    }),
-    z.literal("agent:heartbeat").meta({
-      title: "Send an SDK heartbeat",
-      description: "Lets an SDK process keep its registered Tools available.",
     }),
     z.literal("agent:manage_tools").meta({
       title: "Assign Tool Sources to an Agent Identity",
@@ -185,7 +177,7 @@ export const authzAuthzPermissionActionSchema = z
     z.literal("agent:read").meta({
       title: "Read an Agent Identity",
       description:
-        "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made, including calls to SDK Tools that another Agent Identity hosts. SDK Tools are your own functions, which an SDK Tool Host runs. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
+        "Reads one Agent Identity, with the Tools assigned to it and its model cost. It also reads the outcomes and Effects of the Tool Calls that the Agent Identity's Tasks made. Each Effect count leads to the Tasks behind it: a Task appears only when you can also read it with `agent:read_task`, and the others appear only as a number. Reading its memory needs `agent:view_memory`.",
     }),
     z.literal("agent:read_task").meta({
       title: "Read a Task",
@@ -193,8 +185,9 @@ export const authzAuthzPermissionActionSchema = z
         "Reads a Task: its event stream, its result, and its Analytics records. An Executor is one part of a Task's work. Reading the memory that an Executor of the Task started with also needs `agent:view_memory`.",
     }),
     z.literal("agent:register_tools").meta({
-      title: "Register an SDK Tool catalog",
-      description: "Registers the complete Tool catalog an SDK process offers for an Agent Identity.",
+      title: "Host Tools",
+      description:
+        "Runs SDK Tools for an Agent Identity: declares them, receives their Tool Calls, and answers them. Each Tool Call shows its arguments, and who started the Task. Whoever has it can read every Tool Call to the Agent Identity's SDK Tools.",
     }),
     z.literal("agent:stop_task").meta({
       title: "Stop a Task",
