@@ -5,7 +5,7 @@ import { cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { build } from "esbuild";
 
 rmSync("dist", { recursive: true, force: true });
-execFileSync("npx", ["tsc"], { stdio: "inherit" });
+execFileSync(process.execPath, ["node_modules/typescript/bin/tsc"], { stdio: "inherit" });
 
 // esbuild, which also bundles for Wrangler, takes Zod whole for `import { z }`, with its messages in every language. For
 // `import * as z` it takes only the parts that the SDK uses.

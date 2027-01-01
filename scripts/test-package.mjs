@@ -1,5 +1,5 @@
-// Installs the archive alone in an empty project, as a customer does, and delegates a Task with it on Node and on Bun: one
-// to the test platform, through the encryption that the archive carries, and one to the mock.
+// Installs the archive alone in an empty project, as a customer does, and delegates a Task with it on the runtime of
+// this script, Node or Bun: one to the test platform, through the encryption that the archive carries, and one to the mock.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { block, completed } from "../tests/support/live-task.ts";
 import { startPlatform } from "../tests/support/platform.ts";
 
+const isBun = process.versions.bun !== undefined;
 const archive = resolve(process.argv[2]);
 const project = mkdtempSync(join(tmpdir(), "dualeai-"));
 const platform = await startPlatform();
@@ -51,28 +52,28 @@ async function main() {
     await sdk.close();
   }
   // The thread that serves Tools starts from the archive too. Nothing listens at this address.
-  const warn = (line) => {
-    assert.match(line, /^Duale AI cannot be reached at https:.+ Trying again\\.$/);
-    process.exit();
-  };
-  const logger = { debug() {}, info() {}, warn, error: assert.fail };
+  // The SDK catches what a logger throws, so the logger only passes its line on.
+  const said = Promise.withResolvers();
+  const logger = { debug() {}, info() {}, warn: said.resolve, error: (line) => said.reject(new Error(line)) };
   const sdk = createSdk({ endpoint: "https://127.0.0.1:65535", logger });
   const tool = { name: "ping", description: "Answer.", inputSchema: z.object({}), timeoutMs: 1_000 };
   sdk.tool(tool, () => "pong");
-  await sdk.serveTools();
+  sdk.serveTools().catch(said.reject);
+  assert.match(await said.promise, /^Duale AI cannot be reached at https:.+ Trying again\\.$/);
+  process.exit();
 }
 main();
 `,
   );
-  await run("npm", "install", "--no-audit", "--no-fund", archive);
+  if (isBun) await run("bun", "add", archive);
+  else await run("npm", "install", "--no-audit", "--no-fund", archive);
   assert.ok(!existsSync(join(project, "node_modules/@dualeai")), "the archive carries its encryption");
-  for (const runtime of ["node", "bun"]) {
-    platform.received.length = 0;
-    await run(runtime, "customer.cjs");
-    assert.equal(platform.received[0]?.body.objective, "Recommend one supplier.");
+  await run(process.execPath, "customer.cjs");
+  assert.equal(platform.received[0]?.body.objective, "Recommend one supplier.");
+  // Nothing here runs Workers. Bun bundles for them, which finds a file that the archive lacks.
+  if (isBun) {
+    await run("bun", "build", "customer.cjs", "--target=browser", "--conditions=workerd", "--outdir=workers");
   }
-  // Nothing here runs Workers. This finds a file that the archive lacks for it.
-  await run("bun", "build", "customer.cjs", "--target=browser", "--conditions=workerd", "--outdir=workers");
 } finally {
   rmSync(project, { recursive: true, force: true });
   await platform.stop();

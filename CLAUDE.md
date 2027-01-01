@@ -7,13 +7,16 @@ Duale AI and hosting Customer Tools. The npm package is `dualeai`.
 
 ```console
 $ make install     # install the locked development dependencies
-$ make test        # static checks, then the tests on Node and Bun
+$ make test        # static checks, then the tests
 $ make lint        # fix lint findings, then format
 ```
 
-Run `make lint` and `make test-static` before a commit. CI runs the static checks and the
-tests on every supported version of Node and Bun; `make lint` rewrites files and therefore
-does not run in CI.
+Everything runs on Bun, except `make upgrade`, where npm writes the lock, and
+`make test-func-node` and `make test-package-node`, which test on Node.
+
+Run `make lint` and `make test-static` before a commit. CI runs the static checks once,
+and the tests on every supported version of Node and Bun; `make lint` rewrites files and
+therefore does not run in CI.
 
 ## Searching the code
 
@@ -102,6 +105,12 @@ tag in a trailing comment:
 Use the GitHub `commits/<tag>` API when resolving a pin. It handles lightweight and
 annotated tags; an annotated tag object's SHA is not the commit to execute.
 
+## Package caches follow the branch
+
+`setup-bun` and `setup-node`, under `.github/actions/`, each keep the package cache of their
+runtime. Each workflow gives them the scope, `CACHE_SCOPE`: `main` for `main` and its
+releases, `develop` for every other branch. Never turn a cache off, in a release either.
+
 ## Releases
 
 A published GitHub Release triggers publication. Pushing a tag alone does not publish.
@@ -109,8 +118,7 @@ The release workflow builds one archive, creates SBOMs and provenance, and stage
 archive on npm through Trusted Publishing. A maintainer then approves the
 staged version on npm with a second factor.
 
-Do not add an npm token or another publication path, and restore no cache in the release
-workflow.
+Do not add an npm token or another publication path.
 
 ## Security
 

@@ -2,16 +2,17 @@
 
 ```console
 $ make install     # install the locked development dependencies
-$ make test        # static checks, then the tests on Node and Bun
+$ make test        # static checks, then the tests
 $ make lint        # ESLint --fix, then Prettier
 ```
 
-You need Node 24 or later, npm, Bun 1.4 or later, and `openssl`: each test run makes its own
-certificate, and stores none.
+You need Bun 1.4 or later, and `openssl`: each test run makes its own certificate, and stores
+none. `make test-func-node` runs the tests on Node 24 or later.
 
-`make test` and `make lint` must be green before a pull request. CI runs `make test` on
-every supported version of Node and Bun, `make func-browser` in Chrome and Safari, and
-`make test-package`, which installs the package in an empty project.
+`make test` and `make lint` must be green before a pull request. CI runs the static
+checks once. On every supported version of Node and Bun, it runs the tests, and
+`make test-package`, which installs the package in an empty project. It also runs
+`make test-browser`, in Chrome and Safari.
 
 **Branch from `develop` and open the pull request against `develop`.** `main` is the
 release branch: a release is a tag on it, and gives the package its version.

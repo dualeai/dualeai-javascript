@@ -4,6 +4,8 @@ The examples need what [Before you begin](../README.md#before-you-begin) lists, 
 
 ## Set up the examples
 
+Bun 1.4 or later builds the SDK, also when you run the examples with Node:
+
 ```bash
 git clone https://github.com/dualeai/dualeai-javascript.git
 cd dualeai-javascript
