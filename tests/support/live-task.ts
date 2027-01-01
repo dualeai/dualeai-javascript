@@ -16,17 +16,21 @@ export function block(event: TaskEvent, index: number): string {
 
 export class LiveTask {
   readonly #blocks: string[] = [];
+  #isOver = false;
   readonly #left = Promise.withResolvers<undefined>();
   #more = Promise.withResolvers<undefined>();
   /** Settles when a connection of the SDK closes. */
   readonly left = this.#left.promise;
 
-  /** For each connection: every event so far, then the next ones. */
+  /** For each connection: every event so far, then the next ones. It ends behind the one that ends the Task. */
   get answer(): Answer {
     let next = 0;
     const events: AsyncIterator<string> = {
       next: async () => {
-        while (this.#blocks.length === next) await this.#more.promise;
+        while (this.#blocks.length === next) {
+          if (this.#isOver) return { done: true, value: undefined };
+          await this.#more.promise;
+        }
         next += 1;
         return { done: false, value: this.#blocks[next - 1] ?? "" };
       },
@@ -39,6 +43,7 @@ export class LiveTask {
   }
   send(event: TaskEvent): this {
     this.#blocks.push(block(event, this.#blocks.length));
+    this.#isOver = /^task\.(completed|error|stopped)$/.test(event.type);
     this.#more.resolve(undefined);
     this.#more = Promise.withResolvers();
     return this;

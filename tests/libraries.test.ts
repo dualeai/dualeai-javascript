@@ -16,7 +16,7 @@ const LIBRARY_SENT = {
   id: LIBRARY,
   path: "contracts/2026",
   tags: TAGS,
-  updated_by: "agent:stock-desk",
+  updated_by: "service_account:stock-desk",
   updated_at: "2026-12-27T20:00:00.123456Z",
   created_at: "2026-12-01T08:30:00+01:00",
   deleted_at: null,
@@ -25,7 +25,7 @@ const LIBRARY_READ = {
   id: LIBRARY,
   path: "contracts/2026",
   tags: TAGS,
-  updatedBy: "agent:stock-desk",
+  updatedBy: "service_account:stock-desk",
   updatedAt: new Date("2026-12-27T20:00:00.123Z"),
   createdAt: new Date("2026-12-01T07:30:00.000Z"),
 };

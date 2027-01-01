@@ -211,7 +211,7 @@ export const libraryLibraryErrorCodeSchema = z
   .union([
     z.literal("EXPIRED_UPLOAD").meta({
       title: "Upload Expired",
-      description: "The document had not started processing 24 hours after its upload started, so it was not added.",
+      description: "The uploaded file expired before Duale AI processed it, so the document was not added.",
     }),
     z.literal("DOCUMENT_UPLOAD_CANCELLED").meta({
       title: "Upload Cancelled",

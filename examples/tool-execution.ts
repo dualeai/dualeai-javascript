@@ -1,4 +1,4 @@
-// Declares one Tool, and delegates a Task that calls it. Needs DUALEAI_TOKEN.
+// Declares one Tool, and delegates a Task that calls it. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createSdk } from "dualeai";
 import { z } from "zod";
 
@@ -9,7 +9,7 @@ sdk.tool(
     name: "lookup_stock",
     description: "Return the units available for one product.",
     inputSchema: z.object({ sku: z.string().describe("Product code, such as sku-widget") }),
-    timeoutMs: 5_000,
+    timeoutMs: 30_000,
   },
   ({ sku }) => ({ sku, available: 12 }),
 );

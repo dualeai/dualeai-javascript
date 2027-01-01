@@ -74,7 +74,7 @@ export const publicErrorCodeSchema = z
     }),
     z.literal("EXPIRED_UPLOAD").meta({
       title: "Upload Expired",
-      description: "The document had not started processing 24 hours after its upload started, so it was not added.",
+      description: "The uploaded file expired before Duale AI processed it, so the document was not added.",
     }),
     z.literal("EXTRACTION_FAILED").meta({
       title: "Extraction Failed",
@@ -168,9 +168,6 @@ export const publicErrorCodeSchema = z
     }),
     z.literal("REQUEST_BODY_TOO_LARGE").meta({
       title: "Request Body Too Large",
-    }),
-    z.literal("RESERVED_TOOL_NAME").meta({
-      title: "Reserved Tool Name",
     }),
     z.literal("RESULT_UNAVAILABLE").meta({
       title: "Result Unavailable",

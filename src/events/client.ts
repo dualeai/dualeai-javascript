@@ -14,8 +14,9 @@ import { bridgeBridgeSSEEventSchema } from "../models/bridge.zod.js";
 import type { ProblemDetails as ProblemDetailsWire } from "../models/problem-details.types.js";
 import { problemDetailsSchema } from "../models/problem-details.zod.js";
 import { readWire, unreadable } from "../wire.js";
-import { lost, SEND_LESS } from "./transport.js";
-import type { Caller, OutgoingRequest, Service } from "./transport.js";
+import { encryptionRefusal } from "./http-transport.js";
+import { lost, SEND_LESS, tasksPath } from "./transport.js";
+import type { OutgoingRequest, Service, Target } from "./transport.js";
 
 type TaskEvent = BridgeSSEEvent["data"];
 
@@ -36,8 +37,6 @@ export interface Waiter {
   /** Put on every error. */
   readonly taskId: string | null;
   readonly signal: AbortSignal | undefined;
-  /** Tries for as long as the failure can pass, not `timing.attempts` times. */
-  readonly patient?: true;
 }
 export interface CallSettings<T> extends Waiter {
   /** Null when the answer has no body. */
@@ -48,14 +47,16 @@ export interface CallSettings<T> extends Waiter {
 export function call<T>(
   context: Context,
   service: Service,
-  request: (caller: Caller) => OutgoingRequest,
+  request: (target: Target) => OutgoingRequest,
   settings: CallSettings<T>,
 ): Promise<T> {
   return attempt(context, settings, async (once) => {
     once.within(context.timing.callMs);
     const response = await context.transport.send(service, request, once.signal);
     const text = await response.text().catch(connectionLost);
-    if (!response.ok) throw answerError(response.status, problemOf(text));
+    // The files of a Task go to the folder of its Agent.
+    const namesAgent = service === "http-bridge" || settings.taskId !== null;
+    if (!response.ok) throw refusal(response, text, namesAgent);
     // The caller that gives no `read` asks for no value.
     return settings.read === null ? (undefined as T) : settings.read(parseJson(text, "it"));
   });
@@ -73,13 +74,13 @@ interface Try {
 /** Tries `work` until it succeeds, fails too often in a row, or fails in a way that no try repairs. */
 export async function attempt<T>(
   context: Context,
-  { taskId, signal, patient }: Waiter,
+  { taskId, signal }: Waiter,
   work: (once: Try) => Promise<T>,
 ): Promise<T> {
   const { log, timing } = context;
   const ended = eitherSignal(context.closed, signal);
   let failures = 0;
-  let error: DualeAIError | undefined;
+  let error: DualeAIError;
   for (;;) {
     const own = new AbortController();
     const once = AbortSignal.any([ended, own.signal]);
@@ -99,12 +100,10 @@ export async function attempt<T>(
         },
       });
     } catch (caught) {
-      // The time of patient work is over: its last failure says why, which the signal does not.
-      if (patient && signal?.aborted && error !== undefined) throw error;
       signal?.throwIfAborted();
       error = publicError(once.aborted ? once.reason : caught, taskId);
       failures += 1;
-      if (context.closed.aborted || !error.retryable || (!patient && failures >= timing.attempts)) throw error;
+      if (context.closed.aborted || !error.retryable || failures >= timing.attempts) throw error;
     } finally {
       clearTimeout(timer);
       own.abort();
@@ -112,18 +111,18 @@ export async function attempt<T>(
 
     const seconds = error.problemDetails?.retryAfterSeconds ?? null;
     const asked = seconds !== null ? seconds * 1_000 : error.code === TOO_MANY_REQUESTS ? timing.crowdedWaitMs : 0;
-    if (!patient && asked > LONGEST_WAIT_MS) throw error;
+    if (asked > LONGEST_WAIT_MS) throw error;
     // The random part spreads the calls that failed together.
     const usual = Math.min(timing.firstWaitMs * 2 ** (failures - 1), timing.lastWaitMs);
     const ms = Math.max(asked, usual) + Math.random() * timing.firstWaitMs;
-    // A long outage is worth one warning.
-    const level = failures === timing.attempts ? "warn" : "info";
-    log[level](`${error.message} The SDK tries again.`, { waitMs: Math.round(ms), taskId });
+    log.info(`${error.message} The SDK tries again.`, { waitMs: Math.round(ms), taskId });
     // After an abort, the next try gives its reason.
     await wait(ms, ended).catch(() => undefined);
   }
 }
 
+/** Something on the way can keep an answer open after the event that ends the Task: the result does not wait for it. */
+const ANSWER_END_MS = 100;
 /** A longer wait asked by Duale AI becomes an error that says how long. */
 const LONGEST_WAIT_MS = 60_000;
 
@@ -142,33 +141,47 @@ export function followTask(
     once.within(silenceMs);
     const response = await context.transport.send(
       "http-bridge",
-      ({ tasksPath }) => ({ method: "GET", path: `${tasksPath}/${waiter.taskId}`, lastEventId }),
+      (target) => ({ method: "GET", path: `${tasksPath(target)}/${waiter.taskId}`, lastEventId }),
       once.signal,
     );
-    if (!response.ok) throw answerError(response.status, problemOf(await response.text().catch(connectionLost)));
+    if (!response.ok) throw refusal(response, await response.text().catch(connectionLost), true);
     if (response.body === null) return connectionLost(undefined);
-    // Not `for await`: Safari cannot read a stream that way.
-    const blocks = response.body.getReader();
+    // Not `for await`: Safari before 27 cannot read a stream that way.
+    const parts = response.body.getReader();
+    const decoder = new TextDecoder();
+    // A long event comes in several parts, which can cut a character.
+    let rest = "";
     for (;;) {
-      const { done, value } = await blocks.read().catch(connectionLost);
+      const { done, value } = await parts.read().catch(connectionLost);
       if (done) return connectionLost(undefined);
       once.within(silenceMs);
-      const block = new TextDecoder().decode(value);
-      // This one opens the stream. Any other, an event or a sign of life, says that the connection works.
-      if (!block.startsWith("retry:")) once.progress();
-      lastEventId = fieldOf(block, "id") ?? lastEventId;
-      const type = fieldOf(block, "event") ?? "";
-      const schema = EVENTS.find((one) => one.shape.type.value === type);
-      // A sign of life, or an event of a later version.
-      if (schema === undefined) continue;
-      const event = readWire<TaskEvent>(schema, parseJson(fieldOf(block, "data") ?? "", type), type);
-      if (isTaskEnd(event)) return event;
-      onEvent(event);
+      const blocks = (rest + decoder.decode(value, { stream: true })).split("\n\n");
+      rest = blocks.pop() ?? "";
+      for (const block of blocks) {
+        // This one opens the stream. Any other, an event or a sign of life, says that the connection works.
+        if (!block.startsWith("retry:")) once.progress();
+        lastEventId = fieldOf(block, "id") ?? lastEventId;
+        const type = fieldOf(block, "event") ?? "";
+        const schema = EVENTS.find((one) => one.shape.type.value === type);
+        // A sign of life, or an event of a later version.
+        if (schema === undefined) continue;
+        const event = readWire<TaskEvent>(schema, parseJson(fieldOf(block, "data") ?? "", type), type);
+        if (!isTaskEnd(event)) {
+          onEvent(event);
+          continue;
+        }
+        // The answer ends right behind. Over HTTP/1.1, its connection serves the next request only when it was read whole.
+        await settlesWithin(
+          parts.read().catch(() => undefined),
+          ANSWER_END_MS,
+        );
+        return event;
+      }
     }
   });
 }
 
-/** One field of a block of server-sent events. The encryption gives whole blocks, whose lines end with "\n" alone. */
+/** One field of a block of server-sent events. The encryption ends each line with "\n" alone. */
 function fieldOf(block: string, name: "id" | "event" | "data"): string | undefined {
   const line = block.split("\n").find((line) => line.startsWith(`${name}:`));
   return line?.slice(name.length + 1).trim();
@@ -187,6 +200,11 @@ export function taskFailure({ data }: BridgeTaskErrorResponse, taskId: string): 
     traceId: data.trace_id ?? null,
     problemDetails: publicDetails(data),
   });
+}
+
+/** The error of an encrypted answer that is not a success. */
+export function refusal(response: Response, text: string, namesAgent: boolean): DualeAIError {
+  return encryptionRefusal(response, text) ?? (namesAgent ? agentError : answerError)(response.status, problemOf(text));
 }
 
 /** What Duale AI says of a refusal. Null when it says nothing, or something that the schema refuses. */
@@ -211,17 +229,31 @@ export function answerError(status: number, problem: ProblemDetailsWire | null):
     problemDetails: problem === null ? null : publicDetails(problem),
   });
 }
+/** A refused request, and a refused Task in the answer to a list, read alike. */
+export const REFUSED = "Duale AI refused the token or a permission.";
+
 function answerMeaning(status: number): [typeof DualeAIError, string] {
-  if (status === 401 || status === 403) return [DualeAIAuthError, "Duale AI refused the token or a permission."];
+  if (status === 401 || status === 403) return [DualeAIAuthError, REFUSED];
   // The request itself is right, so this is no BusinessError.
   if (status === 429) return [DualeAIConnectionError, "Duale AI received too many requests at once."];
   if (status >= 400 && status < 500) return [BusinessError, "Duale AI refused the request."];
   return [DualeAIConnectionError, "Duale AI could not answer."];
 }
 
+/** A service token does not say which Agent works, and a wrong Agent is refused in the words of a missing permission. */
+export const CHECK_THE_AGENT =
+  "Check the Agent: DUALEAI_AGENT_ID or createSdk({ agentId }) names it, by the ID on its page in the Platform. Without this setting, the SDK uses the ID of the token's service account.";
+
+/** The error of a request that names the Agent. */
+function agentError(status: number, problem: ProblemDetailsWire | null): DualeAIError {
+  const error = answerError(status, problem);
+  return status === 403 ? new DualeAIAuthError(`${error.message} ${CHECK_THE_AGENT}`, error) : error;
+}
+
 /** What Duale AI says of a failure: each refused field with its reason, and when to come back. */
 function explanation({ detail, errors, retry_after_seconds: seconds }: ProblemDetailsWire): string {
   const sentences = [detail];
+  // TODO: a `message` that repeats `detail` is said twice: "Permission denied. Permission denied." Say it once.
   for (const { field, message } of errors ?? []) sentences.push(field == null ? message : `${field}: ${message}`);
   if (seconds != null) sentences.push(`Try again in ${seconds} s`);
   return sentences.map((sentence) => (sentence.endsWith(".") ? sentence : `${sentence}.`)).join(" ");
@@ -243,7 +275,7 @@ function publicDetails(problem: ProblemDetailsWire): ProblemDetails {
 
 /**
  * The error that one caller gets. A copy, because one failure can end several calls, and each needs its own Task and its
- * own stack. Throws again what is no failure of the exchange, such as a fault of the program.
+ * own stack. Throws again what is no failure of the exchange, such as a bug.
  */
 export function publicError(error: unknown, taskId: string | null): DualeAIError {
   if (!(error instanceof DualeAIError)) throw error;
@@ -308,7 +340,7 @@ export async function settlesWithin(work: Promise<unknown>, ms: number): Promise
   }
 }
 
-/** Keeps the program running, since somebody waits for it. */
+/** Keeps the process running, since somebody waits for it. */
 export async function wait(ms: number, signal: AbortSignal): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const passed = new Promise<void>((resolve) => {

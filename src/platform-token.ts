@@ -1,20 +1,22 @@
-// The credential of each request. An API token, or the sign-in of a person, is exchanged for a platform token that
-// lives for hours or minutes. Only this exchange carries the API token, and nothing ever carries the secret of the
+// The credential of each request. A service token, or the sign-in of a person, is exchanged for a platform token, which
+// a call renews before its end. Only this exchange carries the service token, and nothing ever carries the secret of the
 // platform token: both sides compute it from the public keys that they give each other.
 import { DualeAIAuthError } from "./exceptions.js";
 import { abortable, answerError, parseJson, problemOf, settlesWithin } from "./events/client.js";
-import { challenge, fromHex, outerFailure, platformFetch } from "./events/http-transport.js";
-import type { Caller } from "./events/transport.js";
+import { challenge, fromHex, platformFetch, refusedOutside } from "./events/http-transport.js";
 import { platformTokenPlatformTokenIssueResponseSchema } from "./models/platform-token.zod.js";
 import { onWorkers } from "./runtime.js";
 import type { Logger, SignInCredential, SignInOptions } from "./types.js";
 import { readWire, toHex } from "./wire.js";
 
-interface PlatformToken {
+/** What encrypts a request, and who it speaks for. SDK objects with different Agents share it, so it names none. */
+export interface PlatformToken {
   /** Names the token in each request. It is public. */
   readonly pskId: string;
   readonly psk: string;
-  readonly caller: Caller;
+  readonly tenantId: string;
+  /** The ID of the service account, or of the person, that signed in. */
+  readonly identityId: string;
 }
 
 export interface CredentialProvider {
@@ -27,7 +29,7 @@ export interface CredentialProvider {
 /** Two tries that nothing asks for, a renewal before the end or one after a refusal, are at least this far apart. */
 const PAUSE_MS = 60_000;
 /** For one exchange, which can outlive the calls that wait for it. A person can have to sign in again. */
-const EXCHANGE_MS = 60_000;
+export const EXCHANGE_MS = 60_000;
 /** The longest that a call waits for a renewal while its token still holds. */
 const RENEWAL_MS = 5_000;
 
@@ -37,7 +39,7 @@ interface Held {
   readonly renewAt: number;
   readonly endsAt: number;
 }
-/** The platform token of one Agent or person. It is made of plain values: no timer renews it, a call does. */
+/** The platform token of one service token or person. It is made of plain values: no timer renews it, a call does. */
 interface Shelf {
   held: Held | undefined;
   /** The one that goes on, for every call that needs it. */
@@ -51,44 +53,47 @@ function emptyShelf(): Shelf {
   return { held: undefined, exchange: undefined, renewalPausedUntil: 0, refusalPausedUntil: 0 };
 }
 
-/** For all the SDK objects of the program: a server can make one for each request. Found by address and whole token. */
-const agentShelves = new Map<string, Shelf>();
+/** For all the SDK objects of the process: a server can make one for each request. Found by address and whole token. */
+const serviceShelves = new Map<string, Shelf>();
 
-function agentShelf(endpoint: string, token: string): Shelf {
+function serviceShelf(endpoint: string, token: string): Shelf {
   const key = JSON.stringify([endpoint, token]);
-  let shelf = agentShelves.get(key);
+  let shelf = serviceShelves.get(key);
   if (shelf === undefined) {
-    for (const [other, { held, exchange }] of agentShelves) {
-      if (exchange === undefined && (held === undefined || held.endsAt <= Date.now())) agentShelves.delete(other);
+    for (const [other, { held, exchange }] of serviceShelves) {
+      if (exchange === undefined && (held === undefined || held.endsAt <= Date.now())) serviceShelves.delete(other);
     }
     shelf = emptyShelf();
-    agentShelves.set(key, shelf);
+    serviceShelves.set(key, shelf);
   }
   return shelf;
 }
 
-/** The credential of an Agent. `token` throws when there is none that can be used. */
-export function agentCredentials(endpoint: () => string, token: () => string, log: Logger): CredentialProvider {
+/** The credential of a service token. `token` throws when there is none that can be used. `exchangeMs`: for one exchange. */
+export function serviceCredentials(
+  endpoint: () => string,
+  token: () => string,
+  log: Logger,
+  exchangeMs: number,
+): CredentialProvider {
   return provider(
-    () => agentShelf(endpoint(), token()),
+    () => serviceShelf(endpoint(), token()),
     log,
+    // TODO: `token()` reads the environment again here. When DUALEAI_TOKEN changes just after the call began, the new token
+    // goes to the address of the old one, and its credential is kept under the old one. Read it once for each exchange.
     (signal) => issue(endpoint(), signal, undefined, () => Promise.resolve({ authorization: `Bearer ${token()}` })),
+    exchangeMs,
   );
 }
 
-/** The credential of a person, who acts on one Agent of one Tenant. */
+/** The credential of a person, who acts in one Tenant. */
 export function personCredentials(
   endpoint: () => string,
-  { signIn, tenantId, agentId }: SignInOptions,
+  { signIn, tenantId }: SignInOptions,
   log: Logger,
 ): CredentialProvider {
-  // Never shared: another SDK of the program can speak for another person.
+  // Never shared: another SDK of the process can speak for another person.
   const shelf = emptyShelf();
-  const caller: Caller = {
-    tenantId,
-    agentId,
-    tasksPath: `/v1/hpke/tenants/${tenantId}/agents/${agentId}/tasks`,
-  };
   return provider(
     () => shelf,
     log,
@@ -105,7 +110,7 @@ export function personCredentials(
       if (typeof accessToken !== "string" || !/^(?!dualeai_)[\x21-\x7e]+$/.test(accessToken)) {
         throw new DualeAIAuthError("`accessToken` is not the access token of a person.", {});
       }
-      return issue(endpoint(), signal, caller, async (url, nonce) => {
+      return issue(endpoint(), signal, tenantId, async (url, nonce) => {
         try {
           const dpop = await credential.createProof(url, "POST", nonce);
           return { authorization: `DPoP ${accessToken}`, dpop };
@@ -114,6 +119,7 @@ export function personCredentials(
         }
       });
     },
+    EXCHANGE_MS,
   );
 }
 
@@ -121,6 +127,7 @@ function provider(
   shelfOf: () => Shelf,
   log: Logger,
   start: (signal: AbortSignal) => Promise<Held>,
+  exchangeMs: number,
 ): CredentialProvider {
   return {
     async get(signal) {
@@ -131,7 +138,7 @@ function provider(
       if (holds && (now < held.renewAt || performance.now() < shelf.renewalPausedUntil)) return held.token;
       shelf.renewalPausedUntil = performance.now() + PAUSE_MS;
       try {
-        const renewal = renew(shelf, start, signal);
+        const renewal = renew(shelf, start, exchangeMs, signal);
         // The exchange goes on without this call, for the next ones.
         if (holds && !(await settlesWithin(renewal, RENEWAL_MS))) {
           throw new DOMException("The renewal takes too long.", "TimeoutError");
@@ -160,11 +167,16 @@ function provider(
 }
 
 /** The calls that need a token at the same time share one exchange, which goes on when one of them is given up. */
-async function renew(shelf: Shelf, start: (signal: AbortSignal) => Promise<Held>, signal: AbortSignal): Promise<Held> {
+async function renew(
+  shelf: Shelf,
+  start: (signal: AbortSignal) => Promise<Held>,
+  exchangeMs: number,
+  signal: AbortSignal,
+): Promise<Held> {
   // On Workers, a request cannot wait for the connection of another request.
   if (onWorkers()) return (shelf.held = await abortable(start(signal), signal));
   if (shelf.exchange === undefined) {
-    const limit = AbortSignal.timeout(EXCHANGE_MS);
+    const limit = AbortSignal.timeout(exchangeMs);
     shelf.exchange = abortable(start(limit), limit)
       .then((held) => (shelf.held = held))
       .finally(() => (shelf.exchange = undefined));
@@ -172,25 +184,25 @@ async function renew(shelf: Shelf, start: (signal: AbortSignal) => Promise<Held>
   return abortable(shelf.exchange, signal);
 }
 
-/** `person`: who acts, and where. An API token says it itself. `prove` gives the headers that say who asks. */
+/** `tenantId`: where a person acts. A service token says it itself. `prove` gives the headers that say who asks. */
 async function issue(
   endpoint: string,
   signal: AbortSignal,
-  person: Caller | undefined,
+  tenantId: string | undefined,
   prove: (url: string, nonce: string | undefined) => Promise<Record<string, string>>,
 ): Promise<Held> {
   const url = `${endpoint}/profile/v1/raw/platform-token`;
   const pair = await crypto.subtle.generateKey({ name: "X25519" }, false, ["deriveBits"]);
   const body = JSON.stringify({
     client_public_key: toHex(await crypto.subtle.exportKey("raw", pair.publicKey)),
-    tenant_id: person?.tenantId,
+    tenant_id: tenantId,
   });
   const ask = async (nonce: string | undefined): Promise<Response> => {
     const headers = { ...(await prove(url, nonce)), "content-type": "application/json" };
     return platformFetch(url, { method: "POST", headers, body, signal });
   };
 
-  // For a person, the first answer gives the nonce of the proof (RFC 9449, section 8). It soon ends, so it is not kept.
+  // For a person, the first answer gives the nonce of the proof (RFC 9449, section 9). It soon ends, so it is not kept.
   let response = await ask(undefined);
   const nonce = response.headers.get("dpop-nonce");
   if (nonce !== null && challenge(response).includes("use_dpop_nonce")) {
@@ -206,14 +218,11 @@ async function issue(
     token: {
       pskId: answer.psk_id,
       psk: await derivePsk(pair.privateKey, answer.issuer_public_key),
-      caller: person ?? {
-        tenantId: answer.tenant_id,
-        // An API token always acts as its Agent: `agent:<ID>`.
-        agentId: answer.identity.slice("agent:".length),
-        tasksPath: "/v1/hpke/tasks",
-      },
+      tenantId: answer.tenant_id,
+      // `service_account:<ID>` or `user:<ID>`.
+      identityId: answer.identity.slice(answer.identity.indexOf(":") + 1),
     },
-    // The random part spreads the programs that started together.
+    // The random part spreads the processes that started together.
     renewAt: endsAt - (endsAt - Date.now()) * (0.25 + 0.05 * Math.random()),
     endsAt,
   };
@@ -233,7 +242,7 @@ async function derivePsk(privateKey: CryptoKey, issuerPublicKey: string): Promis
 async function exchangeFailure(response: Response): Promise<Error> {
   const problem = problemOf(await response.text());
   // Without a text of Duale AI, its status says all.
-  if (problem === null) return outerFailure(response.status);
+  if (problem === null) return refusedOutside(response);
   const error = answerError(response.status, problem);
   if (!challenge(response).includes("invalid_dpop_proof")) return error;
   // Duale AI names the field of the proof that is wrong, such as `htu`, and not the function that wrote it.

@@ -36,7 +36,7 @@ if (location.hash !== "") follow(location.hash.slice(1));
 
 /**
  * Put your own sign-in here: read the session of the request, and give the ID of its person, or null for nobody. This one
- * knows one person, and only on your computer, so that a copy put online as it is gives your Agent to nobody.
+ * knows one person, whoever comes by the name `localhost`. It protects nothing: a request written by hand can give it.
  */
 export function signedInPerson(host: string | undefined): string | null {
   return host?.replace(/:\d+$/, "") === "localhost" ? "person-1" : null;

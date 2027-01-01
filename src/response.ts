@@ -1,21 +1,25 @@
 import { attachFiles } from "./attachments.js";
 import type { Context } from "./context.js";
-import { call, followTask, publicError, taskFailure } from "./events/client.js";
+import { call, CHECK_THE_AGENT, followTask, publicError, REFUSED, taskFailure } from "./events/client.js";
 import type { TaskEnd } from "./events/client.js";
 import { textSteps } from "./events/text.js";
-import { TaskStoppedError } from "./exceptions.js";
+import { tasksPath } from "./events/transport.js";
+import { BusinessError, DualeAIAuthError, TaskStoppedError } from "./exceptions.js";
 import type { Attachment } from "./models/attachment.types.js";
 import type { BridgeTaskContinueRequest, BridgeTaskCreateRequest, BridgeTaskResult } from "./models/bridge.types.js";
 import { bridgeBridgeTaskContinueRequestSchema, bridgeBridgeTaskCreateRequestSchema } from "./models/bridge.zod.js";
 import type { RoutingPolicy as RoutingPolicyWire } from "./models/routing-policy.types.js";
 import { taskIdSchema } from "./models/task-id.zod.js";
+import type { TaskListLLMCostQueryRequest } from "./models/task-llm-cost.types.js";
+import { taskLlmCostTaskListLLMCostResponseSchema } from "./models/task-llm-cost.zod.js";
+import { taskOutcomeSchema } from "./models/task-outcome.zod.js";
 import { taskStopTaskStopAcceptedSchema } from "./models/task-stop.zod.js";
 import { pageResponse, pageResponseTo } from "./page-response.js";
 import { checkOptions, resultReader, signalOf } from "./result-schema.js";
 import type { ResultReader } from "./result-schema.js";
 import type { ToolHost } from "./tools/host.js";
 import type { AgentResponse, CallOptions, RoutingPolicy, ServerResponseLike, TaskOptions } from "./types.js";
-import { closedList, readWire } from "./wire.js";
+import { closedList, readWire, unreadable } from "./wire.js";
 
 /** What every Task of one SDK shares. */
 export interface Shared {
@@ -64,20 +68,25 @@ export async function handOver(
 
   const { context, tools } = shared;
   const attachments = files === undefined ? undefined : await attachFiles(context, taskId, files, signal);
-  await tools.offer(signal).catch((error: unknown) => {
+  const hosted = await tools.host(taskId, signal).catch((error: unknown) => {
     signal?.throwIfAborted();
-    // Several Tasks can wait for this one offer: each caller learns its own Task.
+    // Several calls can wait for the same Tools: each caller learns its own Task.
     throw publicError(error, taskId);
   });
   // Written again, since the default deadline is counted from here: sending the files can take minutes.
   const body = request(attachments);
-  // The Task ID makes two sendings one Task.
-  await call(context, "http-bridge", ({ tasksPath }) => ({ method: "POST", path: tasksPath, body }), {
-    read: null,
-    taskId,
-    signal,
-  });
-  tools.serve(taskId);
+  try {
+    // The Task ID makes two sendings one Task.
+    await call(context, "http-bridge", (target) => ({ method: "POST", path: tasksPath(target), body }), {
+      read: null,
+      taskId,
+      signal,
+    });
+  } catch (error) {
+    hosted.failed();
+    throw error;
+  }
+  hosted.submitted();
   return agentResponse(shared, taskId, reader);
 }
 
@@ -140,6 +149,62 @@ export function agentResponse<T>(shared: Shared, taskId: string, reader: ResultR
       return reader.read(completed(end, taskId), taskId);
     },
 
+    async status(options) {
+      const read = (value: unknown) => readWire(taskOutcomeSchema, value, "the answer to status()");
+      const told = await call(
+        context,
+        "analytics",
+        ({ tenantId, agentId }) => ({
+          method: "GET",
+          path: `/v1/hpke/agents/${agentId}/tasks/${taskId}/status?tenant_id=${tenantId}`,
+        }),
+        { read, taskId, signal: signalOf("status()", options) },
+      ).catch((error: unknown) => {
+        // Here it is an answer: Duale AI has recorded nothing for this ID.
+        if (error instanceof BusinessError && error.code === "NOT_FOUND") return null;
+        throw error;
+      });
+      if (told === null) return null;
+      const { status, public_error_code, started_at, ended_at } = told;
+      return {
+        status,
+        errorCode: public_error_code,
+        startedAt: started_at === null ? null : new Date(started_at),
+        endedAt: ended_at === null ? null : new Date(ended_at),
+      };
+    },
+
+    async llmCost(options) {
+      const what = "the answer to llmCost()";
+      const read = (value: unknown) => {
+        const [entry, ...others] = readWire(taskLlmCostTaskListLLMCostResponseSchema, value, what).tasks;
+        if (entry?.task.task_id !== taskId || others.length > 0) {
+          throw unreadable(`${what} is not about this one Task`);
+        }
+        if (entry.result === "forbidden") {
+          throw new DualeAIAuthError(`${REFUSED} ${CHECK_THE_AGENT}`, {
+            code: "AUTHORIZATION_FAILED",
+          });
+        }
+        if (entry.result === "not_found") return null;
+        return {
+          byCurrency: Object.fromEntries(
+            entry.cost_by_currency.map(({ currency, total_cost }) => [currency, total_cost]),
+          ),
+        };
+      };
+      return call(
+        context,
+        "analytics",
+        ({ tenantId, agentId }) => ({
+          method: "POST",
+          path: `/v1/hpke/metrics/tenant/${tenantId}/task-llm-costs`,
+          body: { tasks: [{ agent_id: agentId, task_id: taskId }] } satisfies TaskListLLMCostQueryRequest,
+        }),
+        { read, taskId, signal: signalOf("llmCost()", options) },
+      );
+    },
+
     async *streamText(options) {
       const signal = signalOf("streamText()", options);
       if (!reader.isText) throw new TypeError("This Task gives data, not text: call result().");
@@ -161,7 +226,7 @@ export function agentResponse<T>(shared: Shared, taskId: string, reader: ResultR
       const { accepted_at } = await call(
         context,
         "http-bridge",
-        ({ tasksPath }) => ({ method: "POST", path: `${tasksPath}/${taskId}/stop`, body: { reason } }),
+        (target) => ({ method: "POST", path: `${tasksPath(target)}/${taskId}/stop`, body: { reason } }),
         { read, taskId, signal: signalOf("stop()", options) },
       );
       return { taskId, acceptedAt: new Date(accepted_at) };

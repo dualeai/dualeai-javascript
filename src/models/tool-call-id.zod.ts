@@ -2,7 +2,7 @@
 // ⚠️ Never edit manually
 import { z } from "zod";
 /**
- * Identifier that pairs a Tool Call with its Tool Result. It has 1 to 64 ASCII letters, digits, underscores, or hyphens. The identifier can repeat, so read it together with its Task.
+ * Identifier of a Tool Call, which its Tool Result carries too. It has 1 to 64 ASCII letters, digits, underscores, or hyphens. It is not guaranteed unique, unless the field that holds it says so.
  */
 export const toolCallIdSchema = z
   .string()
@@ -17,7 +17,7 @@ export const toolCallIdSchema = z
     maxLength: 64,
     title: "ToolCallId",
     description:
-      "Identifier that pairs a Tool Call with its Tool Result. It has 1 to 64 ASCII letters, digits, underscores, or hyphens. The identifier can repeat, so read it together with its Task.",
+      "Identifier of a Tool Call, which its Tool Result carries too. It has 1 to 64 ASCII letters, digits, underscores, or hyphens. It is not guaranteed unique, unless the field that holds it says so.",
     examples: ["call-0001", "call-0002"],
   });
 export default toolCallIdSchema;

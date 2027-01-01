@@ -1,0 +1,23 @@
+name: Set up Bun
+description: Installs Bun, and keeps the cache of its packages
+
+inputs:
+  version:
+    description: Release line of Bun, such as 1.5.x
+    required: true
+  cache-scope:
+    description: Branch scope of the cache key, main or develop
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: ${{ inputs.version }}
+
+    # The step above caches Bun, and not the packages.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.bun/install/cache
+        key: bun-packages-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('package-lock.json') }}

@@ -2,15 +2,17 @@
 
 ```console
 $ make install     # install the locked development dependencies
-$ make test        # static checks, then the tests on Node and Bun
+$ make test        # static checks, then the tests
 $ make lint        # ESLint --fix, then Prettier
 ```
 
-You need Node 24 or later, npm, and Bun 1.4 or later.
+You need Bun 1.4 or later, and `openssl`: each test run makes its own certificate, and stores
+none. `make test-func-node` runs the tests on Node 24 or later.
 
-`make test` and `make lint` must be green before a pull request. CI runs `make test` on
-every supported version of Node and Bun, `make func-browser` in Chrome and Safari, and
-`make test-package`, which installs the package in an empty project.
+`make test` and `make lint` must be green before a pull request. CI runs the static
+checks once. On every supported version of Node and Bun, it runs the tests, and
+`make test-package`, which installs the package in an empty project. It also runs
+`make test-browser`, in Chrome and Safari.
 
 **Branch from `develop` and open the pull request against `develop`.** `main` is the
 release branch: a release is a tag on it, and gives the package its version.
@@ -40,13 +42,16 @@ network access; loopback servers owned by the test are fine.
 **No import of a built-in Node module in `src/`.** The same files run in Cloudflare Workers
 and in a browser. `src/runtime.ts` asks for such a module at run time.
 
-**Use synthetic data.** Never put a real API token, Tenant or Agent identifier,
+**Use synthetic data.** Never put a real service token, Tenant or Agent identifier,
 customer record, Task objective, Tool argument, signed upload URL, or captured response
 in a test, issue, log, or fixture.
 
 **Do not hand-edit `src/models/`.** Those modules are generated from the public
 API contract. Open an issue that describes the contract change; maintainers update the
 generated set.
+
+**Do not hand-edit `resources/trusted_roots.pem`.** It holds the roots that the SDK
+trusts by default. Maintainers write it with `make sync-roots`.
 
 **Every lint suppression carries a reason.** Fix the issue instead of disabling a
 rule for the repository. A local suppression is acceptable only when its comment says

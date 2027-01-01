@@ -2,7 +2,7 @@
 // ⚠️ Never edit manually
 import { z } from "zod";
 /**
- * Short model-facing Tool name controlled by Duale AI.
+ * Name of a Tool.
  */
 export const toolNameSchema = z
   .string()
@@ -13,6 +13,6 @@ export const toolNameSchema = z
     minLength: 1,
     maxLength: 64,
     title: "ToolName",
-    description: "Short model-facing Tool name controlled by Duale AI.",
+    description: "Name of a Tool.",
   });
 export default toolNameSchema;

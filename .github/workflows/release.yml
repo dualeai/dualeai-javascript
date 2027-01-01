@@ -11,6 +11,10 @@ concurrency:
 
 permissions: {}
 
+env:
+  # A release is a tag on main.
+  CACHE_SCOPE: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'release') && 'main' || 'develop' }}
+
 jobs:
   build:
     name: release-build
@@ -28,14 +32,16 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # version.sh needs tags
 
-      # Caching is deliberately OFF in the release path. A poisoned cache entry
-      # would be baked into a published, attested artifact, and the attestation
-      # would faithfully certify the compromised bytes.
-      - name: Set up Node
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: ./.github/actions/setup-bun
         with:
-          node-version: "24"
-          package-manager-cache: false
+          version: "1.5.x"
+          cache-scope: ${{ env.CACHE_SCOPE }}
+
+      # Its npm writes the version and the SBOMs.
+      - uses: ./.github/actions/setup-node
+        with:
+          version: "24"
+          cache-scope: ${{ env.CACHE_SCOPE }}
 
       - name: Install dependencies
         run: make install
@@ -109,7 +115,7 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "^24.24.0" # `npm stage` needs npm 11.15 or later
-          package-manager-cache: false
+          package-manager-cache: false # This job installs no package
 
       - name: Stage on npm
         # Staged, not published: a maintainer approves it on npm with a second factor.

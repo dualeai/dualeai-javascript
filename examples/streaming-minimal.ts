@@ -1,4 +1,4 @@
-// Prints an answer while it is written. Needs DUALEAI_TOKEN.
+// Prints an answer while it is written. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createSdk } from "dualeai";
 
 const sdk = createSdk();

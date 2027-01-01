@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { inspect } from "node:util";
 import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import * as dualeai from "dualeai";
@@ -15,11 +16,10 @@ import type { DualeAISDK } from "dualeai";
 import * as v from "valibot";
 import { z } from "zod";
 import { block, completed, LiveTask, timestamp, type TaskEvent } from "./support/live-task.ts";
-import { startPlatform } from "./support/platform.ts";
+import { startPlatform, TASKS } from "./support/platform.ts";
 import type { Platform } from "./support/platform.ts";
-import { quickSdk, quiet } from "./support/shared.ts";
+import { problem, quickSdk, quiet } from "./support/shared.ts";
 
-const TASKS = "/v1/hpke/tasks";
 const TASK = "order-1042";
 
 let platform: Platform;
@@ -27,7 +27,8 @@ let sdk: DualeAISDK;
 beforeEach(async () => {
   platform = await startPlatform();
   platform.on("http-bridge", "POST", TASKS, () => ({ status: 202 }));
-  sdk = createSdk({ token: platform.token, endpoint: platform.endpoint, logger: quiet });
+  const { token, endpoint, trustedRootsFile } = platform;
+  sdk = createSdk({ token, endpoint, trustedRootsFile, logger: quiet });
 });
 afterEach(async () => {
   await sdk.close();
@@ -66,8 +67,33 @@ test("a text comes back as it was written, as many times as it is read", async (
   const task = await sdk.ask("Say hello.", { taskId: TASK });
   assert.equal(await task.result(), "Hello.");
   assert.equal(await task.result(), "Hello.");
-  // Another program, or the same one after a restart.
+  // Another process, or the same one after a restart.
   assert.equal(await sdk.openTask(TASK).result(), "Hello.");
+});
+
+test("the connection of a Task that ended serves the next requests", async () => {
+  async function* events(): AsyncGenerator<string> {
+    yield block(completed("Hello.", null), 0);
+    // The end comes a moment behind, as on a line.
+    await delay(20);
+  }
+  platform.on("http-bridge", "GET", `${TASKS}/${TASK}`, () => ({ events: events() }));
+  const task = sdk.openTask(TASK);
+  for (let read = 0; read < 5; read += 1) await task.result();
+  const ports = platform.outer.map(({ port }) => port);
+  // Two at most: the key and the credential leave at once.
+  assert.ok(new Set(ports).size <= 2, ports.join());
+});
+
+test("a result does not wait for an answer that never ends", async () => {
+  async function* events(): AsyncGenerator<string> {
+    yield block(completed("Hello.", null), 0);
+    await new Promise(() => undefined);
+  }
+  platform.on("http-bridge", "GET", `${TASKS}/${TASK}`, () => ({ events: events() }));
+  const startedAt = performance.now();
+  assert.equal(await sdk.openTask(TASK).result(), "Hello.");
+  assert.ok(performance.now() - startedAt < 5_000);
 });
 
 test("a schema gives an object, a list or a single value", async () => {
@@ -140,6 +166,174 @@ test("each error carries the name that the package gives to its class", () => {
   for (const [name, one] of classes) assert.equal((one as typeof Error).prototype.name, name);
 });
 
+// ---- status()
+
+const STATUS = `/v1/hpke/agents/stock-desk/tasks/${TASK}/status`;
+/** What Duale AI answers at 09:33 about a Task that runs. A time can have microseconds, and any zone. */
+const RUNNING = {
+  status: "running",
+  public_error_code: null,
+  started_at: "2026-12-28T10:30:00.250001+01:00",
+  ended_at: null,
+  task_time_seconds: 179,
+  observed_at: "2026-12-28T09:33:00Z",
+};
+const ENDED = { ended_at: "2026-12-28T09:32:00Z", task_time_seconds: 119 };
+const REFUSED = { ...ENDED, started_at: null, task_time_seconds: null };
+const startedAt = new Date(Date.UTC(2026, 11, 28, 9, 30, 0, 250));
+const endedAt = new Date(Date.UTC(2026, 11, 28, 9, 32, 0));
+const statusAnswers = (status: number, json: object): void => {
+  platform.on("analytics", "GET", STATUS, () => ({ status, json }));
+};
+
+for (const { what, recorded, expected } of [
+  { what: "running", recorded: {}, expected: { status: "running", errorCode: null, startedAt, endedAt: null } },
+  {
+    what: "completed",
+    recorded: { ...ENDED, status: "completed" },
+    expected: { status: "completed", errorCode: null, startedAt, endedAt },
+  },
+  {
+    what: "stopped",
+    recorded: { ...ENDED, status: "stopped" },
+    expected: { status: "stopped", errorCode: null, startedAt, endedAt },
+  },
+  {
+    what: "failed",
+    recorded: { ...ENDED, status: "failed", public_error_code: "TASK_DEADLINE_EXCEEDED" },
+    expected: { status: "failed", errorCode: "TASK_DEADLINE_EXCEEDED", startedAt, endedAt },
+  },
+  {
+    what: "refused before its start",
+    recorded: { ...REFUSED, status: "failed", public_error_code: "BILLING_LIMIT_EXCEEDED" },
+    expected: { status: "failed", errorCode: "BILLING_LIMIT_EXCEEDED", startedAt: null, endedAt },
+  },
+  {
+    what: "no end recorded",
+    recorded: { status: "outcome_not_recorded", task_time_seconds: null },
+    expected: { status: "outcome_not_recorded", errorCode: null, startedAt, endedAt: null },
+  },
+  {
+    what: "a word, a code and a field of a later version",
+    recorded: { status: "paused", public_error_code: "LATER_CODE", later: { a: [1] } },
+    expected: { status: "paused", errorCode: "LATER_CODE", startedAt, endedAt: null },
+  },
+]) {
+  test(`status() says at once what is recorded: ${what}`, async () => {
+    statusAnswers(200, { ...RUNNING, ...recorded });
+    assert.deepEqual(await sdk.openTask(TASK).status(), expected);
+    assert.equal(platform.received.length, 1);
+  });
+}
+
+test("the status of an unknown Task is null, after one question about this Task", async () => {
+  statusAnswers(404, problem(404, "NOT_FOUND", "Nothing is recorded for this Task"));
+  // Just sent, waiting to start, or a wrong ID: nothing tells one from the other.
+  assert.equal(await sdk.openTask(TASK).status(), null);
+  const asked = platform.received.map(({ path, body }) => ({ path, body }));
+  assert.deepEqual(asked, [{ path: `${STATUS}?tenant_id=acme`, body: undefined }]);
+});
+
+for (const { what, status, expected } of [
+  {
+    what: "a service that is down",
+    status: 503,
+    expected: { name: "DualeAIConnectionError", code: "SERVICE_UNAVAILABLE", taskId: TASK, retryable: true },
+  },
+  {
+    what: "a refusal",
+    status: 422,
+    expected: { name: "BusinessError", code: "VALIDATION_ERROR", taskId: TASK, retryable: false },
+  },
+]) {
+  test(`any other answer about the status is an error, and never an unknown Task: ${what}`, async () => {
+    await using quick = quickSdk(platform, { attempts: 2 });
+    statusAnswers(status, problem(status, expected.code, "Not now."));
+    await assert.rejects(quick.openTask(TASK).status(), expected);
+  });
+}
+
+test("a wrong status is refused", async () => {
+  statusAnswers(200, { ...RUNNING, started_at: undefined });
+  const refused = { name: "DualeAIConnectionError", retryable: false, taskId: TASK };
+  await assert.rejects(sdk.openTask(TASK).status(), { ...refused, message: /status\(\)\.started_at/ });
+});
+
+// ---- llmCost()
+
+const COSTS = "/v1/hpke/metrics/tenant/acme/task-llm-costs";
+/** How the request names this Task, and how the answer names it back. */
+const ASKED = { agent_id: "stock-desk", task_id: TASK };
+const costAnswers = (json: object): void => {
+  platform.on("analytics", "POST", COSTS, () => ({ status: 200, json }));
+};
+/** What Duale AI says of one currency. */
+const costIn = (currency: string, total_cost: number, category = "work") => ({
+  currency,
+  total_cost,
+  categories: [{ category, total_cost, total_tokens: 1_200 }],
+});
+/** What Duale AI says of a Task that started. */
+const found = (...cost_by_currency: object[]) => ({ result: "found", task: ASKED, cost_by_currency });
+const NOT_FOUND = { result: "not_found", task: ASKED };
+
+test("the cost is the amount of each currency", async () => {
+  costAnswers({ tasks: [found(costIn("EUR", 0.000015), costIn("JPY", 93), costIn("USD", 1250.62))] });
+  assert.deepEqual(await sdk.openTask(TASK).llmCost(), { byCurrency: { EUR: 0.000015, JPY: 93, USD: 1250.62 } });
+});
+
+test("an unknown cost is an empty object, and not an unknown Task", async () => {
+  costAnswers({ tasks: [found()] });
+  assert.deepEqual(await sdk.openTask(TASK).llmCost(), { byCurrency: {} });
+});
+
+test("the words and the fields of a later version do not hide the cost", async () => {
+  const cost = { ...costIn("USD", 0.62, "a_later_category"), later: 1 };
+  costAnswers({ tasks: [{ ...found(cost), later: { a: [1] } }] });
+  assert.deepEqual(await sdk.openTask(TASK).llmCost(), { byCurrency: { USD: 0.62 } });
+});
+
+test("the cost of a Task that never started is null, after one question about this Task", async () => {
+  costAnswers({ tasks: [NOT_FOUND] });
+  assert.equal(await sdk.openTask(TASK).llmCost(), null);
+  const asked = platform.received.map(({ path, body }) => ({ path, body }));
+  assert.deepEqual(asked, [{ path: COSTS, body: { tasks: [ASKED] } }]);
+});
+
+test("a Task whose cost is refused throws an auth error that names the Agent", async () => {
+  costAnswers({ tasks: [{ result: "forbidden", task: ASKED }] });
+  await assert.rejects(sdk.openTask(TASK).llmCost(), {
+    name: "DualeAIAuthError",
+    message: /Check the Agent/u,
+    code: "AUTHORIZATION_FAILED",
+    retryable: false,
+    taskId: TASK,
+  });
+});
+
+test("an installation that gives no cost is an error, and never an unknown Task", async () => {
+  platform.on("analytics", "POST", COSTS, () => ({ status: 404, json: problem(404, "NOT_FOUND", "Not Found") }));
+  await assert.rejects(sdk.openTask(TASK).llmCost(), { name: "BusinessError", code: "NOT_FOUND", taskId: TASK });
+});
+
+for (const { what, answer } of [
+  { what: "no Task", answer: { tasks: [] } },
+  { what: "this Task twice", answer: { tasks: [NOT_FOUND, NOT_FOUND] } },
+  { what: "another Task", answer: { tasks: [{ ...NOT_FOUND, task: { ...ASKED, task_id: "order-1043" } }] } },
+  {
+    what: "the Executors of a Task",
+    answer: { executors: [], combined: { cost_by_currency: [], input_tokens: 0, output_tokens: 0, models: [] } },
+  },
+  { what: "a result of a later version", answer: { tasks: [{ result: "a_later_result", task: ASKED }] } },
+  { what: "a wrong amount", answer: { tasks: [found(costIn("USD", -0.62))] } },
+]) {
+  test(`an answer about the cost that does not give this one Task is refused: ${what}`, async () => {
+    costAnswers(answer);
+    const refused = { name: "DualeAIConnectionError", retryable: false, taskId: TASK, message: /llmCost\(\)/ };
+    await assert.rejects(sdk.openTask(TASK).llmCost(), refused);
+  });
+}
+
 // ---- streamText()
 
 test("each step is the whole text so far, whatever the order of its pieces", async () => {
@@ -163,8 +357,8 @@ test("each step is the whole text so far, whatever the order of its pieces", asy
   live.send(delta(10, "?", 1));
   live.send(delta(0, "Good", 2));
   assert.equal(await now(), "Good");
-  // The Agent can call a Tool while it writes.
-  live.send({ type: "tool.use", timestamp, tool_call_id: "call-1", name: "lookup", input: {}, deadline_at: null });
+  // An event of a later version of Duale AI.
+  live.send({ type: "task.weather", timestamp });
   live.send(delta(11, "?", 1));
   live.send(delta(1, " day", 2));
   assert.equal(await now(), "Good day");
@@ -237,7 +431,7 @@ test("whoever leaves the loop leaves the Task, which goes on", async () => {
   assert.deepEqual(paths.slice(0, -1), [`GET ${TASKS}/${TASK}`]);
 });
 
-test("a signal ends result(), streamText() and stop() for its own reason", async () => {
+test("a signal ends result(), status(), llmCost(), streamText() and stop() for its own reason", async () => {
   const reason = new Error("the visitor left");
   const live = running();
   const leaving = new AbortController();
@@ -248,6 +442,8 @@ test("a signal ends result(), streamText() and stop() for its own reason", async
   leaving.abort(reason);
   await assert.rejects(next, (error) => error === reason);
   await assert.rejects(result, (error) => error === reason);
+  await assert.rejects(sdk.openTask(TASK).status({ signal: leaving.signal }), (error) => error === reason);
+  await assert.rejects(sdk.openTask(TASK).llmCost({ signal: leaving.signal }), (error) => error === reason);
   await assert.rejects(sdk.openTask(TASK).stop("Late", { signal: leaving.signal }), (error) => error === reason);
   await live.left;
 });

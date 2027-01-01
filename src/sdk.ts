@@ -1,23 +1,24 @@
 import { resolveConfig } from "./config.js";
-import { TIMING } from "./context.js";
-import type { Context, Timing } from "./context.js";
+import { closedError, Context, TIMING } from "./context.js";
+import type { Timing } from "./context.js";
 import { httpTransport } from "./events/http-transport.js";
-import { ConfigurationError, DualeAIConnectionError } from "./exceptions.js";
 import { librariesClient } from "./libraries.js";
 import { agentResponse, checkedTaskId, handOver } from "./response.js";
 import type { HandOverOptions, Shared } from "./response.js";
 import { checkOptions, resultReader } from "./result-schema.js";
-import { toolHost } from "./tools/host.js";
+import { noToolHost, toolHost } from "./tools/host.js";
+import type { ToolHost } from "./tools/host.js";
+import { findHost } from "./tools/start.js";
+import type { FindHost } from "./tools/start.js";
 import type { DualeAISDK, SDKOptions, SignInOptions } from "./types.js";
 
-/** The SDK over any transport: the real one, or the one of `dualeai/testing`. `closed` ends every call that still waits. */
-export function buildSdk(parts: Omit<Context, "closed">, closed: AbortController): DualeAISDK {
-  const context: Context = { ...parts, closed: closed.signal };
-  const tools = toolHost(context);
+/** The SDK over any transport and any host: the real ones, or those of `dualeai/testing`. */
+export function buildSdk(context: Context, tools: ToolHost): DualeAISDK {
   const shared: Shared = { context, tools };
   const close = async (): Promise<void> => {
     await tools.close();
-    closed.abort(new DualeAIConnectionError("The SDK was closed before this call ended. close() stops no Task.", {}));
+    context.close(closedError());
+    context.transport.close();
   };
   return {
     // Here and below, the type follows the option `result`, which `resultReader()` checks.
@@ -28,6 +29,7 @@ export function buildSdk(parts: Omit<Context, "closed">, closed: AbortController
       return agentResponse(shared, checkedTaskId("openTask()", taskId), resultReader(options?.result));
     }) as DualeAISDK["openTask"],
     tool: tools.tool,
+    serveTools: tools.serveTools,
     libraries: librariesClient(context),
     close,
     [Symbol.asyncDispose]: close,
@@ -37,7 +39,7 @@ export function buildSdk(parts: Omit<Context, "closed">, closed: AbortController
 // This form comes first: in the other order, the compiler gives no type to the parameters of a `createProof` written in
 // the call.
 /**
- * For a person who is signed in, in place of an API token. See {@link SignInOptions}.
+ * For a person who is signed in, in place of a service token. See {@link SignInOptions}.
  *
  * @experimental For Duale AI's own applications. It can change in any version.
  */
@@ -48,14 +50,15 @@ export function createSdk(options?: SDKOptions | SignInOptions): DualeAISDK {
   return connectedSdk(options, TIMING);
 }
 
-/** `createSdk()` with the waits of `timing`. The package does not export it. */
-export function connectedSdk(options: SDKOptions | SignInOptions | undefined, timing: Timing): DualeAISDK {
+/** `createSdk()` with other waits, or another host. The package does not export it. */
+export function connectedSdk(
+  options: SDKOptions | SignInOptions | undefined,
+  timing: Timing,
+  find: FindHost = findHost,
+): DualeAISDK {
   const config = resolveConfig(options);
-  const sdk = buildSdk({ transport: httpTransport(config), timing, log: config.log }, new AbortController());
-  return options !== undefined && "signIn" in options ? { ...sdk, tool: refuseTool } : sdk;
-}
-
-function refuseTool(): never {
-  // A person's page would replace the Tools that the customer's server offers to the same Agent.
-  throw new ConfigurationError("tool() needs an API token: a program that signs a person in offers no Tool.", {});
+  const context = new Context({ transport: httpTransport(config), timing, log: config.log });
+  const tools =
+    config.hosting === null ? noToolHost() : toolHost(context, { ...config, ...config.hosting, findHost: find });
+  return buildSdk(context, tools);
 }

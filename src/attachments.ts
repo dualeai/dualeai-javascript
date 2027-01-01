@@ -35,7 +35,7 @@ const DISK = Symbol.for("dualeai.fromPath");
 
 /**
  * A file of this computer, read while it is sent: a wrong path throws a `LibraryUploadError` then, not here. The Agent
- * reads its name and `description`, never its folder. Nothing else in this package reads the disk: never give it a path
+ * reads its name and `description`, never its folder. No other form of a file reads the disk: never give this one a path
  * that a visitor chose.
  */
 export function fromPath(path: string, description?: string): FilePath {
@@ -211,12 +211,12 @@ function nameFile(
     throw new TypeError(`${where}.data is not a Blob or a Uint8Array.`);
   }
   checkDescription(description, where);
-  // A `Blob` copies the bytes: what the program does with them later changes nothing here.
+  // A `Blob` copies the bytes: a later change to them does nothing here.
   const source = data instanceof Blob ? data : new Blob([data as ArrayBufferView<ArrayBuffer>]);
   return { filename: nameOf(filename, where), description, source };
 }
 
-/** The last part of a path, whichever computer wrote it: a folder never leaves the program. */
+/** The last part of a path, whichever computer wrote it: a folder is never sent. */
 function nameOf(path: unknown, where: string): string {
   const name = typeof path === "string" ? path.split(/[\\/]/).findLast((part) => part !== "") : undefined;
   if (name === undefined) throw new TypeError(`${where} has no filename.`);

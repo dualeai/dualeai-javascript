@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
-import { DualeAIAuthError, fromPath, LibraryUploadError } from "dualeai";
+import { BusinessError, DualeAIAuthError, fromPath, LibraryUploadError } from "dualeai";
 import type { DualeAISDK, FileInput } from "dualeai";
 import type { Attachment } from "../dist/models/attachment.types.js";
-import { nowhere, startPlatform } from "./support/platform.ts";
+import { nowhere, SHIPPED_ROOT_MODULE, startPlatform, TASKS } from "./support/platform.ts";
 import type { Answer, Platform, Received } from "./support/platform.ts";
 import { problem, quickSdk } from "./support/shared.ts";
 
@@ -69,7 +69,7 @@ class Libraries {
       const { path } = body as { path: string };
       this.paths.push(path);
       const time = "2026-12-27T20:00:00.123456Z";
-      const by = { updated_by: "agent:stock-desk", updated_at: time, created_at: time, deleted_at: null };
+      const by = { updated_by: "service_account:stock-desk", updated_at: time, created_at: time, deleted_at: null };
       return { status: 201, json: { id: LIBRARY, path, tags: {}, ...by } };
     });
     platform.on("libraries", "POST", `${root}/document-uploads`, (request) => this.#open(request));
@@ -185,7 +185,7 @@ interface World {
 async function inWorld(run: (world: World) => Promise<void>): Promise<void> {
   const platform = await startPlatform();
   const folder = mkdtempSync(join(tmpdir(), "dualeai-secret-folder-"));
-  platform.on("http-bridge", "POST", "/v1/hpke/tasks", () => ({ status: 202 }));
+  platform.on("http-bridge", "POST", TASKS, () => ({ status: 202 }));
   const sdk = quickSdk(platform, WAITS);
   try {
     await run({
@@ -242,7 +242,7 @@ test("a file of the disk arrives whole, with its name and without its folder", (
       { key: document.document_id, filename: "2025.pdf", description: "Contract in force" },
     ]);
     const said = JSON.stringify([platform.received, platform.outer.map(({ url, headers }) => ({ url, headers }))]);
-    assert.ok(!said.includes(folder), "the folder left the program");
+    assert.ok(!said.includes(folder), "the folder was sent");
   }));
 
 test("a wrong path sends nothing, and the error names the file alone", () =>
@@ -341,7 +341,7 @@ test("an empty list of files creates no Library", () =>
     assert.deepEqual(await attach([]), []);
     assert.deepEqual(
       platform.received.map(({ path }) => path),
-      ["/v1/hpke/tasks"],
+      [TASKS],
     );
   }));
 
@@ -408,9 +408,10 @@ test("a part is given up after the last attempt, or at once with the others when
     const refused = await uploadErrorOf(sdk.libraries.upload(LIBRARY, [large]));
     assert.match(refused.message, /HTTP 403/);
     assert.equal(refused.retryable, false);
-    // Time for the others to leave, if nothing stopped them.
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.ok(sent().parts - ATTEMPTS < 20, "the other parts were still sent");
+    // The others would leave beside as many parts of another file, if nothing stopped them.
+    platform.intercept(() => undefined);
+    await sdk.libraries.upload(LIBRARY, [{ data: new Blob([randomBytes(40 * PART_BYTES)]), filename: "b.txt" }]);
+    assert.ok(sent().parts - ATTEMPTS - 40 < 20, "the other parts were still sent");
   }));
 
 test("an error never shows the address of the storage", () =>
@@ -424,7 +425,7 @@ test("an error never shows the address of the storage", () =>
     assert.ok(!shown.includes(SECRET) && !shown.includes("127.0.0.1"), shown);
   }));
 
-test("an ETag that the program cannot read is an error that says so", () =>
+test("an ETag that cannot be read is an error that says so", () =>
   inWorld(async ({ sdk, platform, sent }) => {
     platform.intercept(({ method }) => (method === "PUT" ? { status: 200 } : undefined));
     const error = await uploadErrorOf(sdk.libraries.upload(LIBRARY, [{ data: new Blob(["a"]), filename: "a.txt" }]));
@@ -597,17 +598,20 @@ test("a document that somebody deletes in the meantime is an error, not an endle
 test("a file that cannot be sent gives those that arrived, also the one that was on its way", () =>
   inWorld(async ({ sdk, libraries, platform }) => {
     const { promise: exists, resolve: created } = Promise.withResolvers<undefined>();
+    const { promise: isRefused, resolve: refuse } = Promise.withResolvers<undefined>();
     platform.on("libraries", "POST", `/v1/hpke/tenants/acme/${LIBRARY}/documents`, async ({ body }) => {
       const json = libraries.add(body as NewDocument);
       created(undefined);
-      // The other file is refused while this receipt is on its way.
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      // The other file is refused while this receipt is on its way: a whole request comes and goes behind the refusal.
+      await isRefused;
+      await assert.rejects(sdk.libraries.list(), BusinessError);
       return { status: 202, json };
     });
     platform.intercept(async ({ method, body }) => {
       const text = String(Buffer.from(body));
       if (method !== "PUT" || text === "arrives") return undefined;
       await exists;
+      refuse(undefined);
       return { status: 403 };
     });
     const files = ["arrives", "is refused"].map((text) => ({ data: new Blob([text]), filename: text }));
@@ -687,6 +691,8 @@ test("a page hashes the same, one file at a time, and says that it has no disk",
     cpSync(new URL("../dist", import.meta.url), join(copy, "dist"), { recursive: true });
     cpSync(new URL("../package.json", import.meta.url), join(copy, "package.json"));
     symlinkSync(new URL("../node_modules", import.meta.url), join(copy, "node_modules"));
+    // A page reads no root file: the copy ships the root of the platform.
+    writeFileSync(join(copy, "dist/shipped-roots.js"), SHIPPED_ROOT_MODULE);
     const getBuiltinModule = process.getBuiltinModule.bind(process);
     const digest = crypto.subtle.digest.bind(crypto.subtle);
     let page: typeof import("dualeai");
@@ -695,14 +701,20 @@ test("a page hashes the same, one file at a time, and says that it has no disk",
     try {
       Object.defineProperty(process, "getBuiltinModule", { value: undefined, configurable: true, writable: true });
       page = (await import(pathToFileURL(join(copy, "dist/index.js")).href)) as typeof page;
+      const files = ["a", "b", "c"].map((text) => new File([text.repeat(PART_BYTES + 1)], `${text}.txt`));
+      const contents = await Promise.all(files.map(async (one) => Buffer.from(await one.arrayBuffer())));
       crypto.subtle.digest = async (algorithm, data) => {
+        // Only the hashes of the files count: the SDK hashes other data too, such as its roots.
+        const bytes = ArrayBuffer.isView(data)
+          ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+          : Buffer.from(data);
+        if (!contents.some((content) => content.equals(bytes))) return digest(algorithm, data);
         now += 1;
         most = Math.max(most, now);
         await new Promise((resolve) => setTimeout(resolve, 5));
         now -= 1;
         return digest(algorithm, data);
       };
-      const files = ["a", "b", "c"].map((text) => new File([text.repeat(PART_BYTES + 1)], `${text}.txt`));
       // The Library checks each hash.
       const own = page.createSdk({ token: platform.token, endpoint: platform.endpoint });
       await own.libraries.upload(LIBRARY, files);

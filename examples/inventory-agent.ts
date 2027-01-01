@@ -1,5 +1,5 @@
 // The Tools of a shop: one reads the stock, one reserves units once, one hides a secret from the model.
-// Needs DUALEAI_TOKEN.
+// Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createSdk } from "dualeai";
 import { z } from "zod";
 
@@ -19,7 +19,7 @@ sdk.tool(
     name: "lookup_stock",
     description: "Return the units in stock for one product.",
     inputSchema: z.object({ sku }),
-    timeoutMs: 5_000,
+    timeoutMs: 30_000,
   },
   (input) => ({ sku: input.sku, available: stock.get(input.sku) ?? 0 }),
 );
@@ -29,7 +29,7 @@ sdk.tool(
     name: "reserve_units",
     description: "Reserve units of one product for an order. Takes them out of the stock.",
     inputSchema: z.object({ orderId: z.string().min(1), sku, units: z.int().min(1).max(1_000) }),
-    timeoutMs: 15_000,
+    timeoutMs: 30_000,
   },
   ({ orderId, sku, units }) => {
     // The same call can come twice, so the key names the reservation: one for each product of an order. In production,
@@ -38,8 +38,8 @@ sdk.tool(
     const known = reservations.get(key);
     if (known !== undefined) return known;
     const available = stock.get(sku) ?? 0;
-    // The model reads this message, so it says what is possible.
-    if (units > available) throw new Error(`Only ${available} units of ${sku} are left`);
+    // A refusal is an answer: return it. An error would show a failure in your log.
+    if (units > available) return `Refused: only ${available} units of ${sku} are left.`;
     const reservation = { reserved: units, left: available - units };
     stock.set(sku, reservation.left);
     reservations.set(key, reservation);
@@ -52,14 +52,14 @@ sdk.tool(
     name: "adjust_price",
     description: "Change the list price of one product, in cents.",
     inputSchema: z.object({ sku, priceCents: z.int().min(1) }),
-    timeoutMs: 8_000,
+    timeoutMs: 30_000,
   },
   (input) => {
     try {
       return writePrice(input.sku, input.priceCents);
-    } catch {
-      // The model reads the name and the message of an error: throw one that is safe to read.
-      throw new Error(`The price is refused: the highest one is ${MAX_PRICE_CENTS} cents`);
+    } catch (error) {
+      // The model reads the name and the message of an error: throw one that is safe to read. Your log also has the cause.
+      throw new Error(`The price is refused: the highest one is ${MAX_PRICE_CENTS} cents`, { cause: error });
     }
   },
 );

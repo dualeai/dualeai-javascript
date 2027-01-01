@@ -18,7 +18,8 @@ updates:
   # Pinning actions to SHAs without automated bumping is only half the control: pins
   # rot into "old pinned SHA with a known CVE".
   - package-ecosystem: "github-actions"
-    directory: "/"
+    # "/" covers the workflows, and not the actions of this repository.
+    directories: ["/", "/.github/actions/*"]
     target-branch: "develop"
     schedule:
       interval: "weekly"

@@ -10,54 +10,75 @@ on:
 # out of runner memory if the token has no scopes to begin with.
 permissions: {}
 
+env:
+  # main never restores what another branch saved.
+  CACHE_SCOPE: ${{ github.ref == 'refs/heads/main' && 'main' || 'develop' }}
+
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: node ${{ matrix.node }} / bun ${{ matrix.bun }}
+  static:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read # The only scope a test job needs.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { node: "24", bun: "1.4.x" }
-          - { node: "26", bun: "1.5.x" }
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Set up Node
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: ./.github/actions/setup-bun
         with:
-          node-version: ${{ matrix.node }}
-          cache: npm
+          version: "1.5.x"
+          cache-scope: ${{ env.CACHE_SCOPE }}
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: make install
+
+      - run: make test-static
+
+  func:
+    name: func ${{ matrix.runtime }} ${{ matrix[matrix.runtime] }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The last two LTS lines of Node, and the last two release lines of Bun, which also builds the package.
+        include:
+          - { runtime: node, node: "24", bun: "1.5.x" }
+          - { runtime: node, node: "26", bun: "1.5.x" }
+          - { runtime: bun, bun: "1.4.x" }
+          - { runtime: bun, bun: "1.5.x" }
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          bun-version: ${{ matrix.bun }}
+          persist-credentials: false
 
-      - name: Install dependencies
-        run: make install
+      - uses: ./.github/actions/setup-bun
+        with:
+          version: ${{ matrix.bun }}
+          cache-scope: ${{ env.CACHE_SCOPE }}
 
-      - name: Run static checks
-        run: make test-static
+      - uses: ./.github/actions/setup-node
+        if: matrix.runtime == 'node'
+        with:
+          version: ${{ matrix.node }}
+          cache-scope: ${{ env.CACHE_SCOPE }}
 
-      - name: Run tests
-        run: make test-func
+      - run: make install
 
-      - name: Check the package
-        run: make test-package
+      - run: make test-func-${{ matrix.runtime }}
 
-  browser:
-    name: chrome and safari
+      - run: make test-package-${{ matrix.runtime }}
+
+  func-browser:
+    name: func chrome and safari
     runs-on: macos-26
     timeout-minutes: 15
     permissions:
@@ -68,29 +89,26 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - uses: ./.github/actions/setup-bun
         with:
-          node-version: "24"
-          cache: npm
+          version: "1.5.x"
+          cache-scope: ${{ env.CACHE_SCOPE }}
 
-      - name: Install dependencies
-        run: make install
+      - run: make install
 
-      - name: Run tests
-        run: make func-browser
+      - run: make test-browser
 
-  # Stable branch-protection context for the develop ruleset. The job names above carry
-  # versions, so none of them can provide its required `build` check.
+  # Stable branch-protection context for the develop ruleset, which requires one check, `build`. The names of the
+  # jobs above change with the versions. Without `always()`, a failed job would skip this one, and GitHub takes a
+  # skipped check for a success.
   build:
     name: build
     if: ${{ always() }}
-    needs: [test, browser]
+    needs: [static, func, func-browser]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 2
     steps:
       - name: Require every test job
         env:
-          TEST_RESULT: ${{ needs.test.result }}
-          BROWSER_RESULT: ${{ needs.browser.result }}
-        run: test "$TEST_RESULT" = success && test "$BROWSER_RESULT" = success
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: for result in $RESULTS; do test "$result" = success || exit 1; done

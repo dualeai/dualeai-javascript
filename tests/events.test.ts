@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 import { resolveConfig } from "../dist/config.js";
-import type { Context, Timing } from "../dist/context.js";
+import { Context, type Timing, TIMING } from "../dist/context.js";
 import { abortable, call, followTask, wait } from "../dist/events/client.js";
 import type { CallSettings } from "../dist/events/client.js";
-import { httpTransport } from "../dist/events/http-transport.js";
+import { httpTransport, refusedOutside } from "../dist/events/http-transport.js";
 import type { OutgoingRequest, Transport } from "../dist/events/transport.js";
 import { BusinessError, DualeAIAuthError, DualeAIConnectionError, DualeAIError } from "../dist/exceptions.js";
 import { type TaskEvent } from "./support/live-task.ts";
-import { startPlatform, type Answer } from "./support/platform.ts";
+import { startPlatform, TASKS, type Answer } from "./support/platform.ts";
 import { problem as problemDetails, timersLeft } from "./support/shared.ts";
 
 const taskId = "order-1042-attempt-1";
@@ -21,37 +21,38 @@ const timing: Timing = {
   crowdedWaitMs: 1,
   documentPollMs: 1,
   stepMs: 1,
-  offerMs: 1,
   closeMs: 1,
+  heldMs: 1,
+  host: TIMING.host,
 };
 const tooManyCalls = () => assert.fail("one request too many");
 
 /** An SDK whose platform gives these answers, one for each request. */
 function sdk(answers: ((signal: AbortSignal) => Response | Promise<Response>)[], waits: Partial<Timing> = {}) {
   const requests: OutgoingRequest[] = [];
-  const closing = new AbortController();
   const transport: Transport = {
     async send(_service, request, signal) {
-      requests.push(request({ tenantId: "t", agentId: "a", tasksPath: "/v1/hpke/tasks" }));
+      requests.push(request({ tenantId: "acme", agentId: "stock-desk" }));
       return (answers[requests.length - 1] ?? tooManyCalls)(signal);
     },
     put: tooManyCalls,
-    now: Date.now,
+    prepare: () => Promise.resolve(),
+    close: () => undefined,
   };
   const lines: string[] = [];
   const write = (level: string) => () => void lines.push(level);
   const log = { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") };
-  const context: Context = { transport, log, timing: { ...timing, ...waits }, closed: closing.signal };
+  const context = new Context({ transport, log, timing: { ...timing, ...waits } });
   return {
     context,
     requests,
     lines,
-    close: (reason: unknown) => {
-      closing.abort(reason);
+    close: (error: DualeAIError) => {
+      context.close(error);
     },
   };
 }
-const json = (status: number, body: unknown) => () => new Response(JSON.stringify(body), { status });
+const json = (status: number, body: unknown) => () => Response.json(body, { status });
 const text = (status: number, body: string | null) => () => new Response(body, { status });
 const unreachable = (): never => {
   throw new DualeAIConnectionError("Duale AI cannot be reached.", { retryable: true });
@@ -65,6 +66,7 @@ const noAnswer = (pass: (ms: number) => void, limitMs: number) => (signal: Abort
   return assert.fail("the SDK still waits");
 };
 
+const WRONG_DATE = '{"type":"https://iana.org/assignments/http-problem-types#date"}';
 const problem = (status: number, code: string, more: object = {}) =>
   json(status, { ...problemDetails(status, code, "What happened."), ...more });
 
@@ -82,22 +84,30 @@ async function failure<T extends DualeAIError>(
 
 const facts = ({ code, retryable, taskId, traceId }: DualeAIError) => ({ code, retryable, taskId, traceId });
 
-/** A signal that knows how many listeners it has. */
-function counted() {
-  const controller = new AbortController();
-  const { signal } = controller;
-  const listeners = new Set<unknown>();
-  const add = signal.addEventListener.bind(signal);
-  const remove = signal.removeEventListener.bind(signal);
-  signal.addEventListener = (...args: Parameters<typeof add>) => {
-    listeners.add(args[1]);
-    add(...args);
+/**
+ * The timers that still run after `work`, and the listeners that it leaves on any signal that can still abort: the SDK
+ * listens to signals of its own, made from the one of the caller.
+ */
+async function leftBy(work: () => Promise<void>): Promise<{ timers: number; listeners: number }> {
+  const held = new Map<AbortSignal, Set<unknown>>();
+  const [every, own] = [EventTarget.prototype, AbortSignal.prototype];
+  own.addEventListener = function (this: AbortSignal, ...args: Parameters<EventTarget["addEventListener"]>) {
+    held.set(this, (held.get(this) ?? new Set()).add(args[1]));
+    every.addEventListener.apply(this, args);
   };
-  signal.removeEventListener = (...args: Parameters<typeof remove>) => {
-    listeners.delete(args[1]);
-    remove(...args);
+  own.removeEventListener = function (this: AbortSignal, ...args: Parameters<EventTarget["removeEventListener"]>) {
+    held.get(this)?.delete(args[1]);
+    every.removeEventListener.apply(this, args);
   };
-  return { controller, signal, listeners };
+  try {
+    const timers = await timersLeft(work);
+    const listeners = [...held].reduce((sum, [signal, { size }]) => (signal.aborted ? sum : sum + size), 0);
+    return { timers, listeners };
+  } finally {
+    // Those of every `EventTarget` again.
+    Reflect.deleteProperty(own, "addEventListener");
+    Reflect.deleteProperty(own, "removeEventListener");
+  }
 }
 
 /**
@@ -106,11 +116,9 @@ function counted() {
  */
 async function onClock(work: (waits: readonly number[], pass: (ms: number) => void) => Promise<void>): Promise<void> {
   const { setTimeout: start, clearTimeout: clear } = globalThis;
-  const realNow = performance.now.bind(performance);
   const limits = new Map<unknown, { readonly at: number; readonly run: () => void }>();
   const waits: number[] = [];
   let now = 0;
-  Object.assign(performance, { now: () => now });
   Object.assign(globalThis, {
     setTimeout: (run: () => void, ms: number) => {
       if (ms !== timing.callMs && ms !== timing.silenceMs) {
@@ -134,12 +142,11 @@ async function onClock(work: (waits: readonly number[], pass: (ms: number) => vo
     });
   } finally {
     Object.assign(globalThis, { setTimeout: start, clearTimeout: clear });
-    Object.assign(performance, { now: realNow });
   }
 }
 
 describe("call", () => {
-  const post = () => ({ method: "POST", path: "/v1/hpke/tasks", body: { a: 1 } }) as const;
+  const post = () => ({ method: "POST", path: TASKS, body: { a: 1 } }) as const;
   const settings = (more: Partial<CallSettings<unknown>> = {}): CallSettings<unknown> => ({
     read: (value) => value,
     taskId,
@@ -209,6 +216,8 @@ describe("call", () => {
     const cases = [
       [problem(401, "AUTHENTICATION_FAILED"), DualeAIAuthError, "AUTHENTICATION_FAILED", false],
       [problem(403, "AUTHORIZATION_FAILED"), DualeAIAuthError, "AUTHORIZATION_FAILED", false],
+      // It quotes the refusal of a wrong clock.
+      [problem(400, "BAD_REQUEST", { detail: WRONG_DATE }), BusinessError, "BAD_REQUEST", false],
       [problem(404, "NOT_FOUND"), BusinessError, "NOT_FOUND", false],
       [text(415, "unsupported"), BusinessError, null, false],
       [problem(500, "INTERNAL_ERROR", { retryable: false }), DualeAIConnectionError, "INTERNAL_ERROR", false],
@@ -222,11 +231,15 @@ describe("call", () => {
   });
 
   it("waits after too many requests, even when the answer calls them final", async () => {
-    const refusals = [text(429, "error code: 1015"), problem(429, "RATE_LIMIT_EXCEEDED", { retryable: false })];
-    const { context } = sdk([...refusals, json(200, 1)], { crowdedWaitMs: 9_000 });
+    // The first one comes from the edge of Duale AI, which knows nothing of the encryption.
+    const atTheEdge = (): never => {
+      throw refusedOutside(new Response("error code: 1015", { status: 429 }));
+    };
+    const final = problem(429, "RATE_LIMIT_EXCEEDED", { retryable: false });
+    const { context } = sdk([atTheEdge, text(429, null), final, json(200, 1)], { attempts: 4, crowdedWaitMs: 9_000 });
     await onClock(async (waits) => {
       assert.equal(await call(context, "http-bridge", post, settings()), 1);
-      assert.deepEqual(waits.map(inSeconds), [9, 9]);
+      assert.deepEqual(waits.map(inSeconds), [9, 9, 9]);
     });
   });
 
@@ -249,23 +262,6 @@ describe("call", () => {
     });
   });
 
-  it("tries for as long as the failure can pass when nobody waits, and warns once of a long outage", async () => {
-    const outage = Array.from({ length: timing.attempts * 3 }, () => unreachable);
-    const late = problem(503, "SERVICE_UNAVAILABLE", { retry_after_seconds: 3_600 });
-    const { context, requests, lines } = sdk([...outage, late, json(200, 1)]);
-    await onClock(async (waits) => {
-      assert.equal(await call(context, "http-bridge", post, settings({ patient: true })), 1);
-      assert.equal(waits.map(inSeconds).at(-1), 3_600);
-    });
-    assert.equal(requests.length, outage.length + 2);
-    assert.deepEqual(
-      lines.filter((level) => level !== "info"),
-      ["warn"],
-    );
-    const refused = sdk([unreachable, problem(403, "AUTHORIZATION_FAILED")]);
-    await failure(call(refused.context, "http-bridge", post, settings({ patient: true })), DualeAIAuthError);
-  });
-
   it("throws at once when the wait is too long, and says how long", async () => {
     const { context, requests } = sdk([problem(429, "RATE_LIMIT_EXCEEDED", { retry_after_seconds: 3_600 })]);
     const error = await failure(call(context, "http-bridge", post, settings()), DualeAIConnectionError);
@@ -283,7 +279,7 @@ describe("call", () => {
     assert.equal(requests.length, 1);
   });
 
-  it("lets a fault of the program through as it is", async () => {
+  it("lets a bug through as it is", async () => {
     const fault = new RangeError("a fault");
     const read = () => {
       throw fault;
@@ -293,11 +289,11 @@ describe("call", () => {
 
   it("gives each Task its own error when several calls fail for one reason", async () => {
     const shared = new DualeAIAuthError("The token is refused.", {});
-    const { context } = sdk([]);
-    const fails: Context = { ...context, transport: { ...context.transport, send: () => Promise.reject(shared) } };
+    const fails = () => Promise.reject(shared);
+    const { context } = sdk([fails, fails]);
     const ids = ["order-1-attempt-1", "order-2-attempt-1"];
     const calls = ids.map((id) =>
-      failure(call(fails, "http-bridge", post, settings({ taskId: id })), DualeAIAuthError),
+      failure(call(context, "http-bridge", post, settings({ taskId: id })), DualeAIAuthError),
     );
     assert.deepEqual(
       (await Promise.all(calls)).map((error) => error.taskId),
@@ -306,32 +302,32 @@ describe("call", () => {
   });
 
   it("ends with the reason of the signal, before the request, during it, and between two tries", async () => {
-    // The very same one, even when a program cancels its other Tasks with the error of the first that failed.
+    // The very same one, even when the caller cancels its other Tasks with the error of the first that failed.
     const reason = new DualeAIError("Another Task failed.", {});
     const none = sdk([]);
     const refused = call(none.context, "http-bridge", post, settings({ signal: AbortSignal.abort(reason) }));
     assert.equal(await refused.catch((error: unknown) => error), reason);
     assert.equal(none.requests.length, 0);
     for (const answer of [silence, unreachable]) {
-      const { signal, controller, listeners } = counted();
+      const controller = new AbortController();
       const { context } = sdk([answer], { firstWaitMs: 60_000, lastWaitMs: 60_000 });
-      const left = await timersLeft(async () => {
-        const pending = call(context, "http-bridge", post, settings({ signal }));
+      const left = await leftBy(async () => {
+        const pending = call(context, "http-bridge", post, settings({ signal: controller.signal }));
         await wait(5, new AbortController().signal);
         controller.abort(reason);
         assert.equal(await pending.catch((error: unknown) => error), reason);
       });
-      assert.deepEqual([left, listeners.size], [0, 0]);
+      assert.deepEqual(left, { timers: 0, listeners: 0 });
     }
   });
 
   it("leaves no timer and no listener after an answer", async () => {
-    const { signal, listeners } = counted();
+    const { signal } = new AbortController();
     const { context } = sdk([unreachable, json(200, 1)]);
-    const left = await timersLeft(async () => {
+    const left = await leftBy(async () => {
       await call(context, "http-bridge", post, settings({ signal }));
     });
-    assert.deepEqual([left, listeners.size], [0, 0]);
+    assert.deepEqual(left, { timers: 0, listeners: 0 });
   });
 
   it("ends when the SDK closes, with the Task in the error, and announces no other try", async () => {
@@ -429,12 +425,13 @@ describe("the events of a Task", () => {
     const { context, requests } = sdk([stream.answer]);
     assert.deepEqual(await read(context), [delta(0), delta(1), last]);
     assert.equal(stream.isOpen(), false);
-    assert.deepEqual(requests, [{ method: "GET", path: `/v1/hpke/tasks/${taskId}`, lastEventId: undefined }]);
+    assert.deepEqual(requests, [{ method: "GET", path: `${TASKS}/${taskId}`, lastEventId: undefined }]);
   });
 
   it("go on after the last one when the connection is cut, whatever the way", async (t: TestContext) => {
     const platform = await startPlatform();
-    const transport = httpTransport(resolveConfig({ endpoint: platform.endpoint, token: platform.token }));
+    const { endpoint, token, trustedRootsFile } = platform;
+    const transport = httpTransport(resolveConfig({ endpoint, token, trustedRootsFile }));
     t.after(() => platform.stop());
     const arrived = Promise.withResolvers<undefined>();
     async function* broken() {
@@ -448,9 +445,10 @@ describe("the events of a Task", () => {
       { cut: true },
       { events: [block("9:1", last)] },
     ];
-    platform.on("http-bridge", "GET", `/v1/hpke/tasks/${taskId}`, () => answers.shift() ?? tooManyCalls());
+    platform.on("http-bridge", "GET", `${TASKS}/${taskId}`, () => answers.shift() ?? tooManyCalls());
     const events: TaskEvent[] = [];
-    const end = await followTask({ ...sdk([]).context, transport }, { taskId, signal: undefined }, (event) => {
+    const { timing, log } = sdk([]).context;
+    const end = await followTask(new Context({ transport, timing, log }), { taskId, signal: undefined }, (event) => {
       events.push(event);
       arrived.resolve(undefined);
     });
@@ -459,6 +457,27 @@ describe("the events of a Task", () => {
       platform.received.map(({ headers }) => headers["last-event-id"]),
       [undefined, "7:1", "8:1", "8:1"],
     );
+  });
+
+  it("are the same wherever the connection cuts them, however slowly a long one comes", async () => {
+    const accented: TaskEvent = { type: "content.delta", delta: "été 🚚", generation: 1, sequence: 0 };
+    const text = ["retry: 3000\n\n", block("7:1", accented), heartbeat, block("9:1", last)].join("");
+    const bytes = new TextEncoder().encode(text);
+    await onClock(async (_, pass) => {
+      for (const size of [1, 2, 3, bytes.length]) {
+        let at = 0;
+        const slow = (signal: AbortSignal) => {
+          const pull = (stream: ReadableStreamDefaultController<Uint8Array>) => {
+            pass(timing.silenceMs * 0.6);
+            signal.throwIfAborted();
+            if (at < bytes.length) stream.enqueue(bytes.slice(at, (at += size)));
+            else stream.close();
+          };
+          return new Response(new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 }));
+        };
+        assert.deepEqual(await read(sdk([slow]).context), [accented, last]);
+      }
+    });
   });
 
   it("skip an event that this version does not know, and keep its number", async () => {
@@ -519,18 +538,18 @@ describe("the events of a Task", () => {
 
   it("stop by the signal, which closes the connection at once and leaves no timer and no listener", async () => {
     const reason = { any: "value" };
-    const { signal, controller, listeners } = counted();
+    const controller = new AbortController();
     const stream = connection();
     const { context } = sdk([stream.answer]);
-    const left = await timersLeft(async () => {
-      const reading = read(context, signal).catch((error: unknown) => error);
+    const left = await leftBy(async () => {
+      const reading = read(context, controller.signal).catch((error: unknown) => error);
       await soon();
       assert.equal(stream.isOpen(), true);
       controller.abort(reason);
       assert.equal(stream.isOpen(), false);
       assert.equal(await reading, reason);
     });
-    assert.deepEqual([left, listeners.size], [0, 0]);
+    assert.deepEqual(left, { timers: 0, listeners: 0 });
   });
 
   it("stop when the SDK closes, with the Task in the error", async () => {

@@ -1,4 +1,4 @@
-// Reads what Duale AI sends. The generated schemas refuse all that they do not name, which is right for what the SDK
+// Reads what Duale AI sends. Most generated schemas refuse all that they do not name, which is right for what the SDK
 // sends. For an answer, an installed version must keep working when Duale AI adds a field or a word, so what is new is
 // told apart from what is wrong here.
 import type { core, ZodType } from "zod";
@@ -55,7 +55,7 @@ export function isObject(value: unknown): value is object {
 }
 
 /** Bytes as Duale AI writes them in a text. */
-export function toHex(bytes: ArrayBuffer): string {
+export function toHex(bytes: ArrayBuffer | Uint8Array): string {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 

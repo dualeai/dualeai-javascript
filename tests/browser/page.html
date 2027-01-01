@@ -1,24 +1,13 @@
 <!doctype html>
 <meta charset="utf-8" />
 <title>The SDK in a page</title>
-<script type="importmap">
-  {
-    "imports": {
-      "dualeai": "/page.test/dist/index.js",
-      "#wasm": "/page.test/dist/wasm-inline.js",
-      "@dualeai/hpke-http/browser": "/page.test/node_modules/@dualeai/hpke-http/dist/browser.js",
-      "zod": "/page.test/node_modules/zod/index.js"
-    }
-  }
-</script>
 <script type="module">
   // The platform is on this computer: it reads https://platform.test/… as /platform.test/…
   const realFetch = fetch;
   window.fetch = (url, init) => realFetch(String(url).replace("https:/", ""), init);
 
   async function ask() {
-    const { createSdk } = await import("dualeai");
-    const { z } = await import("zod");
+    const { createSdk, z } = await import("/page.test/sdk.js");
     const sdk = createSdk({
       signIn: {
         getCredential: async () => ({

@@ -1,6 +1,9 @@
 {
-  "entry": ["scripts/*.mjs", "tests/*.ts", "examples/**/*.ts"],
+  // The build makes one text of `src/tools/thread.ts`.
+  "entry": ["src/tools/thread.ts", "scripts/*.mjs", "tests/*.ts", "tests/processes/*.ts", "examples/**/*.ts"],
   "ignore": ["src/models/**"],
   // Only the Makefile runs it.
   "ignoreDependencies": ["prettier"],
+  // Of the system: the tests make their certificate with it.
+  "ignoreBinaries": ["openssl"],
 }

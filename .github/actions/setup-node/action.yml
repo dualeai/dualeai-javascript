@@ -1,0 +1,23 @@
+name: Set up Node
+description: Installs Node, and keeps the cache of the packages of npm
+
+inputs:
+  version:
+    description: Release line of Node, such as 24
+    required: true
+  cache-scope:
+    description: Branch scope of the cache key, main or develop
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      with:
+        node-version: ${{ inputs.version }}
+
+    # Not `cache: npm` in the step above: its key takes no scope.
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.npm
+        key: npm-packages-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('package-lock.json') }}

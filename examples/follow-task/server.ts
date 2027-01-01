@@ -1,4 +1,5 @@
-// The site on Node's own server: node examples/follow-task/server.ts, then http://localhost:3000. Needs DUALEAI_TOKEN.
+// The site on Node's own server: node examples/follow-task/server.ts, then http://localhost:3000.
+// Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { text } from "node:stream/consumers";
 import { createSdk } from "dualeai";

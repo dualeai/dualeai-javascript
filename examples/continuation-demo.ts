@@ -1,4 +1,4 @@
-// Continues a Task, and asks the second one for a typed result. Needs DUALEAI_TOKEN.
+// Continues a Task, and asks the second one for a typed result. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createSdk } from "dualeai";
 import { z } from "zod";
 

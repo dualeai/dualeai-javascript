@@ -9,8 +9,8 @@ import type { AgentResponse, CallOptions, DualeAISDK } from "dualeai";
 import { TIMING, type Timing } from "../dist/context.js";
 import { connectedSdk } from "../dist/sdk.js";
 import { completed, LiveTask, timestamp } from "./support/live-task.ts";
-import { startPlatform, type Answer } from "./support/platform.ts";
-import { problem } from "./support/shared.ts";
+import { startPlatform, TASKS, type Answer } from "./support/platform.ts";
+import { problem, ROOTS_LINE } from "./support/shared.ts";
 
 const TASK_ID = "supplier-1042";
 const DONE = (status: string): string => `event: done\ndata: {"status":"${status}"}\n\n`;
@@ -25,18 +25,21 @@ async function start(
 ): Promise<{ sdk: DualeAISDK; logged: unknown[][] }> {
   const platform = await startPlatform();
   let asked = 0;
-  platform.on("http-bridge", "GET", `/v1/hpke/tasks/${TASK_ID}`, () => {
+  platform.on("http-bridge", "GET", `${TASKS}/${TASK_ID}`, () => {
     asked += 1;
     const answer = answers[Math.min(asked, answers.length) - 1] ?? UNREACHABLE;
     return answer instanceof LiveTask ? answer.answer : answer;
   });
   const logged: unknown[][] = [];
   const log = (level: string) => (message: string, details?: object) => {
-    logged.push([level, message, details]);
+    if (message !== ROOTS_LINE) logged.push([level, message, details]);
   };
   const logger = { debug: log("debug"), info: log("info"), warn: log("warn"), error: log("error") };
-  const { token, endpoint } = platform;
-  const sdk = connectedSdk({ token, endpoint, logger }, { ...TIMING, attempts: 2, firstWaitMs: 1, ...timing });
+  const { token, endpoint, trustedRootsFile } = platform;
+  const sdk = connectedSdk(
+    { token, endpoint, trustedRootsFile, logger },
+    { ...TIMING, attempts: 2, firstWaitMs: 1, ...timing },
+  );
   t.after(async () => {
     await sdk.close();
     await platform.stop();
@@ -153,7 +156,7 @@ for (const form of forms) {
       assertComesBackInSeconds(blocks[0]);
     });
 
-    test("ends without done when the program closes, so that the browser finds the next one", async (t) => {
+    test("ends without done when the SDK closes, so that the browser finds the next one", async (t) => {
       const { sdk, logged } = await start(t, [new LiveTask()]);
       const page = blocksOf(await form.open(t, sdk.openTask(TASK_ID), {}));
       await page.next();
@@ -322,7 +325,7 @@ test("a page that reads slowly gets the newest text, not the ones that it missed
 
 test("a text that arrives in many small pieces is not sent whole for each of them", async (t) => {
   const duale = new LiveTask();
-  const { sdk } = await start(t, [duale]);
+  const { sdk } = await start(t, [duale], { stepMs: 1_000 });
   const page = allBlocks(await sdk.openTask(TASK_ID).toResponse());
   const whole = "x".repeat(60);
   for (let count = 1; count <= whole.length; count += 1) {
@@ -347,12 +350,13 @@ test("toResponse(res) waits for a page that reads slowly", async (t) => {
     socket.pause();
     socket.write("GET / HTTP/1.1\r\nhost: page.test\r\nconnection: close\r\n\r\n");
   });
-  // More than the connection holds by itself: the rest waits in this program.
+  // More than the connection holds by itself: the rest waits in this process.
   const text = "x".repeat(5_000_000);
   duale.write(text);
   while (target?.writableNeedDrain !== true) await sleep(1);
   const waiting = target.writableLength;
   duale.write("y");
+  await shows(sdk, `${text}y`);
   await sleep(30); // many times the pause between two messages
   assert.ok(target.writableLength <= waiting, "a second text waits behind the first");
   duale.send(completed(`${text}y`, null));

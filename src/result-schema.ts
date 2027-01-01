@@ -106,6 +106,8 @@ export function inputJsonSchema(schema: unknown, option: string): JsonObject {
   }
   const written = describe(schema, standard.jsonSchema, standard.vendor, option);
   // Zod gives the limits of a double to some numbers: Duale AI refuses an integer that a double does not hold exactly.
+  // TODO: Zod gives an integer the limits of a safe one, so the same function declared in Python is another Tool for Duale
+  // AI. Leave them out for a Tool.
   return rootOf(
     jsonCopy(written, (key, value) =>
       BOUNDS.includes(key) && Number.isInteger(value) && !Number.isSafeInteger(value) ? undefined : value,

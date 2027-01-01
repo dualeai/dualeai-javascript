@@ -1,9 +1,11 @@
-// Creates a Library, adds a document, and reads both back. Needs DUALEAI_TOKEN, and `library:read` and `library:write`
-// on `library:examples/library-management/*`.
+// Creates a Library, adds a document, and reads both back. Needs DUALEAI_TOKEN and DUALEAI_AGENT_ID.
 import { createSdk } from "dualeai";
 
+const agentId = process.env.DUALEAI_AGENT_ID;
+if (agentId === undefined) throw new Error("Set DUALEAI_AGENT_ID.");
+
 const sdk = createSdk();
-const { id } = await sdk.libraries.create({ path: `examples/library-management/${crypto.randomUUID()}` });
+const { id } = await sdk.libraries.create({ path: `agent/${agentId}/library-management/${crypto.randomUUID()}` });
 const library = await sdk.libraries.update(id, { tags: { purpose: "example" } });
 console.log(`Library ${library.id}: ${library.path}`);
 

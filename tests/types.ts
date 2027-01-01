@@ -13,7 +13,10 @@ import type {
   Schema,
   ResultWord,
   RoutingPolicy,
+  TaskLLMCost,
   TaskOptions,
+  TaskOutcome,
+  ToolContext,
 } from "dualeai";
 import * as v from "valibot";
 import { z } from "zod";
@@ -108,6 +111,64 @@ export function openedAsText(): AgentResponse {
   return task;
 }
 
+// ---- The status of a Task
+export async function statusOfATask(): Promise<void> {
+  const task = sdk.openTask(taskId, { result: Decision });
+  exactly<TaskOutcome | null>()(await task.status({ signal }));
+}
+/** Each word is accepted, and so is any later one: `tsc` never says that a word is missing here. */
+export function inWords(outcome: TaskOutcome | null): string {
+  if (outcome === null) return "Nothing is recorded yet";
+  const { status, errorCode, startedAt, endedAt } = outcome;
+  exactly<Date | null>()(startedAt);
+  exactly<Date | null>()(endedAt);
+  switch (status) {
+    case "running":
+      return `Runs since ${startedAt?.toISOString() ?? ""}`;
+    case "completed":
+    case "stopped":
+      return `${status} at ${endedAt?.toISOString() ?? ""}`;
+    case "failed":
+      return errorCode === "BILLING_LIMIT_EXCEEDED" ? "Reload the wallet" : (errorCode ?? "failed");
+    case "outcome_not_recorded":
+      return "How it ended is not recorded";
+    default:
+      exactly<string>()(status);
+      return status;
+  }
+}
+export function noOutcome(outcome: TaskOutcome): unknown[] {
+  return [
+    // @ts-expect-error -- it is null while nothing is recorded
+    sdk.openTask(taskId).status() satisfies Promise<TaskOutcome>,
+    // @ts-expect-error -- the end can be missing
+    outcome.endedAt.getTime(),
+    // @ts-expect-error -- a record that was read does not change
+    (outcome.status = "completed"),
+  ];
+}
+
+// ---- The LLM cost of a Task
+export async function costOfATask(): Promise<void> {
+  const cost = await sdk.openTask(taskId, { result: Decision }).llmCost({ signal });
+  exactly<TaskLLMCost | null>()(cost);
+  if (cost === null) return;
+  for (const [currency, amount] of Object.entries(cost.byCurrency)) {
+    exactly<string>()(currency);
+    exactly<number>()(amount);
+  }
+}
+export function noAmount(cost: TaskLLMCost): unknown[] {
+  return [
+    // @ts-expect-error -- it is null while no Task that started is recorded
+    sdk.openTask(taskId).llmCost() satisfies Promise<TaskLLMCost>,
+    // @ts-expect-error -- no cost can be known in this currency
+    cost.byCurrency["USD"].toFixed(2),
+    // @ts-expect-error -- a record that was read does not change
+    (cost.byCurrency["USD"] = 0),
+  ];
+}
+
 // ---- What the request can say
 export async function everyOption(person: { id: string }, order: { id: string }): Promise<void> {
   await sdk.ask("x", {
@@ -134,6 +195,31 @@ export async function missingValues(maybe: {
   const base: TaskOptions = { priority: "fast" };
   const task = await sdk.ask("x", { ...base, result: Decision, streaming: false });
   exactly<Decided>()(await task.result());
+}
+/** One check that several Tools share. */
+export async function sharedCheck(): Promise<void> {
+  const onlyStaff =
+    <Input>(run: (input: Input, context: ToolContext) => Promise<string>) =>
+    (input: Input, context: ToolContext) =>
+      context.startedBy.id === "service_account:intranet" ? run(input, context) : "Refused: ask from the intranet.";
+  const options = { description: "x", timeoutMs: 30_000 };
+  const read = sdk.tool(
+    { ...options, name: "read_order", inputSchema: z.object({ orderId: z.string() }) },
+    onlyStaff(async ({ orderId }) => Promise.resolve(orderId)),
+  );
+  sdk.tool(
+    { ...options, name: "refund", inputSchema: z.object({ units: z.number() }) },
+    onlyStaff(async ({ units }) => Promise.resolve(units.toFixed())),
+  );
+  const context: ToolContext = {
+    signal: new AbortController().signal,
+    remainingMs: () => 30_000,
+    taskId,
+    toolCallId: "0f",
+    startedBy: { id: "service_account:intranet" },
+    correctedBy: [],
+  };
+  exactly<string>()(await read({ orderId: "1042" }, context));
 }
 /** A function of the developer that takes any schema. */
 export async function wrapped<S extends Schema>(schema: S, options: CallOptions): Promise<InferResult<S>> {
@@ -186,5 +272,7 @@ export function refused(form: FormData): unknown[] {
     sdk.openTask(taskId, { signal }),
     // @ts-expect-error -- a handle is not a promise: its result is
     sdk.openTask(taskId) satisfies PromiseLike<unknown>,
+    // @ts-expect-error -- the option is `agentId`
+    createSdk({ agent: "invoice-review" }),
   ];
 }
