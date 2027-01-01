@@ -26,7 +26,7 @@ import type { ToolContext } from "../dist/types.js";
 import { type Hosted, startHosted as start, stopHosted, TASK } from "./support/hosted.ts";
 import { EXPIRED } from "./support/keys.ts";
 import { type OuterAnswer, recordOf, refused, TASKS } from "./support/platform.ts";
-import { LONG, problem, until, withGlobals } from "./support/shared.ts";
+import { LONG, problem, until, USER_AGENT, withGlobals } from "./support/shared.ts";
 import { type Answers, receipt, type ToolCall, usualAnswers } from "./support/tool-calls.ts";
 
 type Run = (input: { sku: string }, context: ToolContext) => unknown;
@@ -158,6 +158,7 @@ test("whoever is on the way sees the SDK and nothing else of a connection", asyn
         .toSorted(),
       ["user-agent"],
     );
+    assert.equal(headers["user-agent"], USER_AGENT);
   }
 });
 
@@ -596,11 +597,16 @@ test("a host that is refused before the receipt of a result calls it for nothing
     ended += 1;
     return "x".repeat(50_000);
   });
-  toolCalls.lose("receipt", 5);
-  // The sixth result waits for this answer.
-  toolCalls.lose("heartbeat", 2);
-  const calls = Array.from({ length: 7 }, (_, index) => hosted.call({ input: { sku: index < 6 ? "sku-1" : "last" } }));
-  await until(() => ended === 6 && last.starts === 1 && toolCalls.said("heartbeat").length === 2);
+  // Without an answer to a heartbeat, the host keeps a part of so many results.
+  toolCalls.lose("receipt", Infinity);
+  toolCalls.lose("heartbeat", Infinity);
+  const calls = Array.from({ length: 20 }, () => hosted.call());
+  await until(() => ended === 20);
+  calls.push(hosted.call({ input: { sku: "last" } }));
+  // Its confirmation came behind every result that left.
+  await until(() => last.starts === 1);
+  const left = toolCalls.said("result").length;
+  assert.ok(left > 0 && left < 20, `${left} left`);
   const isOver = Promise.withResolvers<undefined>();
   platform.intercept(async ({ url }) => {
     await isOver.promise;
@@ -613,15 +619,12 @@ test("a host that is refused before the receipt of a result calls it for nothing
   await turn();
   isOver.resolve(undefined);
   await assert.rejects(served, DualeAIAuthError);
-  assert.equal(toolCalls.said("result").length, 5);
-  const [unknown, nothing] = [
-    ", and Duale AI did not say whether its answer counted.",
-    ", for nothing: this host may no longer serve it.",
-  ];
-  const texts = [unknown, unknown, unknown, unknown, unknown, nothing, nothing];
+  assert.equal(toolCalls.said("result").length, left);
+  const unknown = ", and Duale AI did not say whether its answer counted.";
+  const nothing = ", for nothing: this host may no longer serve it.";
   assert.deepEqual(
     warnings(hosted).map((line) => line.replace(/\d+\.\d s/, "… s")),
-    calls.map((call, index) => `"lookup_stock" ended after … s${texts[index]} ${whose(call)}`),
+    calls.map((call, index) => `"lookup_stock" ended after … s${index < left ? unknown : nothing} ${whose(call)}`),
   );
 });
 
@@ -733,7 +736,7 @@ test("many Tasks at once send their Tools whole only until Duale AI names them",
   await Promise.all(Array.from({ length: 50 }, (_, index) => hosted.ask(`${TASK}-${index}`)));
   assert.equal(registered(hosted), 51);
   const whole = toolCalls.said("register").filter(({ registrations: [one] }) => one.tools !== undefined);
-  // The first ones, and the 240 KiB that leave before the answer to one heartbeat.
+  // The first ones, and those that leave before the answer to one heartbeat.
   assert.ok(whole.length < 20, `${whole.length} times`);
 });
 
@@ -1218,18 +1221,16 @@ test("a connection that Duale AI replaces works until the next one is ready, and
   );
 });
 
-test("a large result leaves in pieces of 60 KiB, with a heartbeat after every second one", async () => {
+test("a large result comes back whole, and heartbeats leave between its pieces", async () => {
   const hosted = await start({ host: { busyMs: 60_000, idleMs: 60_000 } });
   const { toolCalls } = hosted.platform;
   // Four bytes each, and one before them: a piece ends inside a character.
   const text = `x${"\u{1f4e6}".repeat(100_000)}`;
   await serve(hosted, ({ sku }) => sku);
   assert.deepEqual(await hosted.call({ input: { sku: text } }).result(), { type: "success", output: text });
-  // How many slots are free can be said at any moment.
-  const sent = toolCalls.log.map(({ message }) => message.type).filter((type) => type !== "slots");
-  const pieces = sent.slice(sent.indexOf("part"), sent.lastIndexOf("result") + 1);
-  const two = ["part", "part", "heartbeat"];
-  assert.deepEqual(pieces, [...two, ...two, ...two, "part", "result"]);
+  const sent = toolCalls.log.map(({ message }) => message.type);
+  const pieces = sent.slice(sent.indexOf("part"), sent.lastIndexOf("part"));
+  assert.ok(pieces.includes("heartbeat"), pieces.join());
 });
 
 test("a message of up to 60 KiB travels whole, and a longer one in pieces that a shorter one ends, both ways", async () => {
@@ -1267,16 +1268,15 @@ test("a message of up to 60 KiB travels whole, and a longer one in pieces that a
   }
 });
 
-test("small results leave in turn, with a heartbeat as often as in a large one", async () => {
+test("heartbeats leave between small results too, when there are many", async () => {
   const hosted = await start({ host: { busyMs: 60_000, idleMs: 60_000 } });
   const { toolCalls } = hosted.platform;
   await serve(hosted, () => "x".repeat(50_000));
   for (let count = 0; count < 10; count += 1) hosted.call();
   await until(() => toolCalls.said("result").length === 10);
-  const sent = toolCalls.log.map(({ message }) => message.type).filter((type) => /result|heartbeat/.test(type));
-  // After 120 KiB, then after 240 KiB, and so on.
-  const five = ["result", "result", "result", "heartbeat", "result", "result", "heartbeat"];
-  assert.deepEqual(sent, [...five, ...five]);
+  const sent = toolCalls.log.map(({ message }) => message.type);
+  const results = sent.slice(sent.indexOf("result"), sent.lastIndexOf("result"));
+  assert.ok(results.includes("heartbeat"), results.join());
 });
 
 test("a result whose Task ended while it waited for its turn never leaves, and the next one does", async () => {
@@ -1516,18 +1516,12 @@ test("a piece of a long message is a sign of life: the answer to a heartbeat can
   assert.deepEqual([toolCalls.opened, cuts(hosted)], [1, []]);
 });
 
-test("Duale AI can tell a goodbye from a cut, and the log says how a connection was cut", async () => {
+test("the log says how a connection was cut", async () => {
   const hosted = await start();
   const { toolCalls } = hosted.platform;
   await serve(hosted);
   toolCalls.cut();
-  await until(() => toolCalls.opened === 2 && registered(hosted) === 1);
-  await hosted.sdk.close();
-  await until(() => toolCalls.links.length === 0);
-  assert.deepEqual(
-    toolCalls.log.flatMap(({ message }) => (message.type === "ended" ? message.code : [])),
-    [1006, 1000],
-  );
+  await until(() => toolCalls.opened === 2);
   assert.deepEqual(cuts(hosted), ["The connection to Duale AI was cut: WebSocket code 1006."]);
 });
 

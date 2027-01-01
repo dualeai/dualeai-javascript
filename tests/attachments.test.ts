@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
-import { DualeAIAuthError, fromPath, LibraryUploadError } from "dualeai";
+import { BusinessError, DualeAIAuthError, fromPath, LibraryUploadError } from "dualeai";
 import type { DualeAISDK, FileInput } from "dualeai";
 import type { Attachment } from "../dist/models/attachment.types.js";
 import { nowhere, SHIPPED_ROOT_MODULE, startPlatform, TASKS } from "./support/platform.ts";
@@ -408,9 +408,10 @@ test("a part is given up after the last attempt, or at once with the others when
     const refused = await uploadErrorOf(sdk.libraries.upload(LIBRARY, [large]));
     assert.match(refused.message, /HTTP 403/);
     assert.equal(refused.retryable, false);
-    // Time for the others to leave, if nothing stopped them.
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.ok(sent().parts - ATTEMPTS < 20, "the other parts were still sent");
+    // The others would leave beside as many parts of another file, if nothing stopped them.
+    platform.intercept(() => undefined);
+    await sdk.libraries.upload(LIBRARY, [{ data: new Blob([randomBytes(40 * PART_BYTES)]), filename: "b.txt" }]);
+    assert.ok(sent().parts - ATTEMPTS - 40 < 20, "the other parts were still sent");
   }));
 
 test("an error never shows the address of the storage", () =>
@@ -597,17 +598,20 @@ test("a document that somebody deletes in the meantime is an error, not an endle
 test("a file that cannot be sent gives those that arrived, also the one that was on its way", () =>
   inWorld(async ({ sdk, libraries, platform }) => {
     const { promise: exists, resolve: created } = Promise.withResolvers<undefined>();
+    const { promise: isRefused, resolve: refuse } = Promise.withResolvers<undefined>();
     platform.on("libraries", "POST", `/v1/hpke/tenants/acme/${LIBRARY}/documents`, async ({ body }) => {
       const json = libraries.add(body as NewDocument);
       created(undefined);
-      // The other file is refused while this receipt is on its way.
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      // The other file is refused while this receipt is on its way: a whole request comes and goes behind the refusal.
+      await isRefused;
+      await assert.rejects(sdk.libraries.list(), BusinessError);
       return { status: 202, json };
     });
     platform.intercept(async ({ method, body }) => {
       const text = String(Buffer.from(body));
       if (method !== "PUT" || text === "arrives") return undefined;
       await exists;
+      refuse(undefined);
       return { status: 403 };
     });
     const files = ["arrives", "is refused"].map((text) => ({ data: new Blob([text]), filename: text }));

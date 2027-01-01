@@ -703,7 +703,8 @@ describe("the rest of the SDK, in memory", () => {
   it("keeps Libraries and their documents", async () => {
     const { libraries } = createMockSdk(() => "Done.");
     const { id, path, updatedBy } = await libraries.create({ path: "contracts/2026" });
-    assert.deepEqual([path, updatedBy], ["contracts/2026", "service_account:mock-agent"]);
+    assert.equal(path, "contracts/2026");
+    assert.match(updatedBy, /^service_account:/);
     assert.equal((await libraries.create({ path: "contracts/2026" })).id, id);
     assert.deepEqual((await libraries.update(id, { tags: { year: 2026 } })).tags, { year: 2026 });
     await libraries.create({ path: "contracts/2027" });

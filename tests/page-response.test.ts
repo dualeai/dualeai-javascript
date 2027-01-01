@@ -325,7 +325,7 @@ test("a page that reads slowly gets the newest text, not the ones that it missed
 
 test("a text that arrives in many small pieces is not sent whole for each of them", async (t) => {
   const duale = new LiveTask();
-  const { sdk } = await start(t, [duale]);
+  const { sdk } = await start(t, [duale], { stepMs: 1_000 });
   const page = allBlocks(await sdk.openTask(TASK_ID).toResponse());
   const whole = "x".repeat(60);
   for (let count = 1; count <= whole.length; count += 1) {
@@ -356,6 +356,7 @@ test("toResponse(res) waits for a page that reads slowly", async (t) => {
   while (target?.writableNeedDrain !== true) await sleep(1);
   const waiting = target.writableLength;
   duale.write("y");
+  await shows(sdk, `${text}y`);
   await sleep(30); // many times the pause between two messages
   assert.ok(target.writableLength <= waiting, "a second text waits behind the first");
   duale.send(completed(`${text}y`, null));

@@ -142,7 +142,7 @@ test("a credential near its end is renewed by one call, while the others use it"
   assert.equal(platform.outer.length, 2);
 });
 
-test("while a renewal fails, the credential is used to its end, with one try and one warning a minute", async (t: TestContext) => {
+test("while a renewal fails, the credential is used to its end, and the calls of one moment share one try and one warning", async (t: TestContext) => {
   const advance = clock(t);
   const credentials = serviceAccount(platform.token);
   const first = await credentials.get(waiting);
@@ -151,7 +151,8 @@ test("while a renewal fails, the credential is used to its end, with one try and
   for (const tries of [1, 2]) {
     for (let i = 0; i < 5; i += 1) assert.equal((await credentials.get(waiting)).pskId, first.pskId);
     assert.deepEqual([platform.outer.length, warnings.length], [1 + tries, tries]);
-    advance(MINUTE);
+    // One minute before its end.
+    advance(9 * MINUTE);
   }
   assert.match(String(warnings[0]?.[0]), /ends in 10 min/);
   const printed = inspect(warnings, { depth: Infinity, showHidden: true });
