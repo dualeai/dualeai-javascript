@@ -22,7 +22,6 @@ writeFileSync("dist/version.js", `export const VERSION = ${JSON.stringify(versio
 // does not export its WebAssembly, which Workers must import, and its JavaScript refuses the WebAssembly of any other
 // version. An install then takes no native add-on. The cost: a repair of the library reaches a customer only with a new
 // version of the SDK. The folders stay as the library has them, because its files name each other.
-// TODO: the locked library sends no request body on Bun, Deno and Workers. Lock a version that does before a release.
 // TODO: the SDK carries a part of the library that it never runs, its server. Leaving it out needs a change in the library.
 // TODO: the SBOM of a release leaves this library out, because its step in .github/workflows/release.yml deletes the
 // development dependencies. Move the library to "dependencies" there first.
