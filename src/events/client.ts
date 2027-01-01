@@ -146,7 +146,7 @@ export function followTask(
     );
     if (!response.ok) throw refusal(response, await response.text().catch(connectionLost), true);
     if (response.body === null) return connectionLost(undefined);
-    // Not `for await`: Safari cannot read a stream that way.
+    // Not `for await`: Safari before 27 cannot read a stream that way.
     const parts = response.body.getReader();
     const decoder = new TextDecoder();
     // A long event comes in several parts, which can cut a character.

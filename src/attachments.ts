@@ -35,7 +35,7 @@ const DISK = Symbol.for("dualeai.fromPath");
 
 /**
  * A file of this computer, read while it is sent: a wrong path throws a `LibraryUploadError` then, not here. The Agent
- * reads its name and `description`, never its folder. Nothing else in this package reads the disk: never give it a path
+ * reads its name and `description`, never its folder. No other form of a file reads the disk: never give this one a path
  * that a visitor chose.
  */
 export function fromPath(path: string, description?: string): FilePath {

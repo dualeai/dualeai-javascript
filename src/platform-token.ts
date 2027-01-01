@@ -79,6 +79,8 @@ export function serviceCredentials(
   return provider(
     () => serviceShelf(endpoint(), token()),
     log,
+    // TODO: `token()` reads the environment again here. When DUALEAI_TOKEN changes just after the call began, the new token
+    // goes to the address of the old one, and its credential is kept under the old one. Read it once for each exchange.
     (signal) => issue(endpoint(), signal, undefined, () => Promise.resolve({ authorization: `Bearer ${token()}` })),
     exchangeMs,
   );
@@ -200,7 +202,7 @@ async function issue(
     return platformFetch(url, { method: "POST", headers, body, signal });
   };
 
-  // For a person, the first answer gives the nonce of the proof (RFC 9449, section 8). It soon ends, so it is not kept.
+  // For a person, the first answer gives the nonce of the proof (RFC 9449, section 9). It soon ends, so it is not kept.
   let response = await ask(undefined);
   const nonce = response.headers.get("dpop-nonce");
   if (nonce !== null && challenge(response).includes("use_dpop_nonce")) {

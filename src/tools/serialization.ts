@@ -17,7 +17,11 @@ export function isPlain(value: object): boolean {
 /** The objects and lists that a result holds inside one another: Duale AI reads no more. */
 const DEEPEST_RESULT = Number(bridgeToolRunOutputLevelsSchema.maxValue);
 
-/** For one call of `JSON.stringify()`: refuses what it would change in silence. Only `undefined` and half an emoji still are. */
+/**
+ * For one call of `JSON.stringify()`: refuses most of what it would change in silence. Still changed: `undefined`, half
+ * an emoji, a date, which becomes text, and an object that hides a part of itself.
+ * TODO: an error with a field of its own, such as the `code` of a system error, goes out without its message.
+ */
 function exactly(): (this: Readonly<Record<string, unknown>>, key: string, written: unknown) => unknown {
   /** How deep each object is, counted with `{ result }` around it. */
   const depths = new WeakMap<object, number>();
@@ -57,7 +61,7 @@ function refusal(value: unknown, written: unknown): string | null {
   if (Number.isInteger(written) && !Number.isSafeInteger(written)) {
     return "is too big an integer to be sent exactly: return it as text";
   }
-  // A Map, a Set, an Error or a Promise shows no field of its own, and would be sent as {}.
+  // A Map, a Set, a Promise, or an Error without a field of its own, would be sent as {}.
   const hidden = isObject(written) && !Array.isArray(written) && !isPlain(written) && Object.keys(written).length === 0;
   if (hidden || typeof written === "function" || typeof written === "symbol") {
     return "cannot be sent as JSON: return text, a number or a plain object";
