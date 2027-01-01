@@ -31,8 +31,9 @@ test-static: build
 	npx tsc -p tsconfig.test.json
 	npx knip
 
+# Without a limit, Node waits for ever for a test that hangs, and never names it.
 test-func: build
-	node --test "tests/**/*.test.ts"
+	node --test --test-timeout=60000 "tests/**/*.test.ts"
 	bun test tests
 
 # Chrome and Safari, so it needs macOS.
