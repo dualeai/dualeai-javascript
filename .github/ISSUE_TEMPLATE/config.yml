@@ -5,4 +5,4 @@ contact_links:
     about: Do not open a public issue. Report privately; see SECURITY.md.
   - name: SDK documentation
     url: https://duale.ai/en/docs/sdk
-    about: Read the concepts, limits, and permissions. The samples are in Python.
+    about: Read the concepts, limits, and permissions.
