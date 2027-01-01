@@ -4,7 +4,7 @@ import { resolveConfig } from "../dist/config.js";
 import { Context, type Timing, TIMING } from "../dist/context.js";
 import { abortable, call, followTask, wait } from "../dist/events/client.js";
 import type { CallSettings } from "../dist/events/client.js";
-import { httpTransport } from "../dist/events/http-transport.js";
+import { httpTransport, refusedOutside } from "../dist/events/http-transport.js";
 import type { OutgoingRequest, Transport } from "../dist/events/transport.js";
 import { BusinessError, DualeAIAuthError, DualeAIConnectionError, DualeAIError } from "../dist/exceptions.js";
 import { type TaskEvent } from "./support/live-task.ts";
@@ -84,22 +84,30 @@ async function failure<T extends DualeAIError>(
 
 const facts = ({ code, retryable, taskId, traceId }: DualeAIError) => ({ code, retryable, taskId, traceId });
 
-/** A signal that knows how many listeners it has. */
-function counted() {
-  const controller = new AbortController();
-  const { signal } = controller;
-  const listeners = new Set<unknown>();
-  const add = signal.addEventListener.bind(signal);
-  const remove = signal.removeEventListener.bind(signal);
-  signal.addEventListener = (...args: Parameters<typeof add>) => {
-    listeners.add(args[1]);
-    add(...args);
+/**
+ * The timers that still run after `work`, and the listeners that it leaves on any signal that can still abort: the SDK
+ * listens to signals of its own, made from the one of the caller.
+ */
+async function leftBy(work: () => Promise<void>): Promise<{ timers: number; listeners: number }> {
+  const held = new Map<AbortSignal, Set<unknown>>();
+  const [every, own] = [EventTarget.prototype, AbortSignal.prototype];
+  own.addEventListener = function (this: AbortSignal, ...args: Parameters<EventTarget["addEventListener"]>) {
+    held.set(this, (held.get(this) ?? new Set()).add(args[1]));
+    every.addEventListener.apply(this, args);
   };
-  signal.removeEventListener = (...args: Parameters<typeof remove>) => {
-    listeners.delete(args[1]);
-    remove(...args);
+  own.removeEventListener = function (this: AbortSignal, ...args: Parameters<EventTarget["removeEventListener"]>) {
+    held.get(this)?.delete(args[1]);
+    every.removeEventListener.apply(this, args);
   };
-  return { controller, signal, listeners };
+  try {
+    const timers = await timersLeft(work);
+    const listeners = [...held].reduce((sum, [signal, { size }]) => (signal.aborted ? sum : sum + size), 0);
+    return { timers, listeners };
+  } finally {
+    // Those of every `EventTarget` again.
+    Reflect.deleteProperty(own, "addEventListener");
+    Reflect.deleteProperty(own, "removeEventListener");
+  }
 }
 
 /**
@@ -108,11 +116,9 @@ function counted() {
  */
 async function onClock(work: (waits: readonly number[], pass: (ms: number) => void) => Promise<void>): Promise<void> {
   const { setTimeout: start, clearTimeout: clear } = globalThis;
-  const realNow = performance.now.bind(performance);
   const limits = new Map<unknown, { readonly at: number; readonly run: () => void }>();
   const waits: number[] = [];
   let now = 0;
-  Object.assign(performance, { now: () => now });
   Object.assign(globalThis, {
     setTimeout: (run: () => void, ms: number) => {
       if (ms !== timing.callMs && ms !== timing.silenceMs) {
@@ -136,7 +142,6 @@ async function onClock(work: (waits: readonly number[], pass: (ms: number) => vo
     });
   } finally {
     Object.assign(globalThis, { setTimeout: start, clearTimeout: clear });
-    Object.assign(performance, { now: realNow });
   }
 }
 
@@ -226,11 +231,15 @@ describe("call", () => {
   });
 
   it("waits after too many requests, even when the answer calls them final", async () => {
-    const refusals = [text(429, "error code: 1015"), problem(429, "RATE_LIMIT_EXCEEDED", { retryable: false })];
-    const { context } = sdk([...refusals, json(200, 1)], { crowdedWaitMs: 9_000 });
+    // The first one comes from the edge of Duale AI, which knows nothing of the encryption.
+    const atTheEdge = (): never => {
+      throw refusedOutside(new Response("error code: 1015", { status: 429 }));
+    };
+    const final = problem(429, "RATE_LIMIT_EXCEEDED", { retryable: false });
+    const { context } = sdk([atTheEdge, text(429, null), final, json(200, 1)], { attempts: 4, crowdedWaitMs: 9_000 });
     await onClock(async (waits) => {
       assert.equal(await call(context, "http-bridge", post, settings()), 1);
-      assert.deepEqual(waits.map(inSeconds), [9, 9]);
+      assert.deepEqual(waits.map(inSeconds), [9, 9, 9]);
     });
   });
 
@@ -300,25 +309,25 @@ describe("call", () => {
     assert.equal(await refused.catch((error: unknown) => error), reason);
     assert.equal(none.requests.length, 0);
     for (const answer of [silence, unreachable]) {
-      const { signal, controller, listeners } = counted();
+      const controller = new AbortController();
       const { context } = sdk([answer], { firstWaitMs: 60_000, lastWaitMs: 60_000 });
-      const left = await timersLeft(async () => {
-        const pending = call(context, "http-bridge", post, settings({ signal }));
+      const left = await leftBy(async () => {
+        const pending = call(context, "http-bridge", post, settings({ signal: controller.signal }));
         await wait(5, new AbortController().signal);
         controller.abort(reason);
         assert.equal(await pending.catch((error: unknown) => error), reason);
       });
-      assert.deepEqual([left, listeners.size], [0, 0]);
+      assert.deepEqual(left, { timers: 0, listeners: 0 });
     }
   });
 
   it("leaves no timer and no listener after an answer", async () => {
-    const { signal, listeners } = counted();
+    const { signal } = new AbortController();
     const { context } = sdk([unreachable, json(200, 1)]);
-    const left = await timersLeft(async () => {
+    const left = await leftBy(async () => {
       await call(context, "http-bridge", post, settings({ signal }));
     });
-    assert.deepEqual([left, listeners.size], [0, 0]);
+    assert.deepEqual(left, { timers: 0, listeners: 0 });
   });
 
   it("ends when the SDK closes, with the Task in the error, and announces no other try", async () => {
@@ -529,18 +538,18 @@ describe("the events of a Task", () => {
 
   it("stop by the signal, which closes the connection at once and leaves no timer and no listener", async () => {
     const reason = { any: "value" };
-    const { signal, controller, listeners } = counted();
+    const controller = new AbortController();
     const stream = connection();
     const { context } = sdk([stream.answer]);
-    const left = await timersLeft(async () => {
-      const reading = read(context, signal).catch((error: unknown) => error);
+    const left = await leftBy(async () => {
+      const reading = read(context, controller.signal).catch((error: unknown) => error);
       await soon();
       assert.equal(stream.isOpen(), true);
       controller.abort(reason);
       assert.equal(stream.isOpen(), false);
       assert.equal(await reading, reason);
     });
-    assert.deepEqual([left, listeners.size], [0, 0]);
+    assert.deepEqual(left, { timers: 0, listeners: 0 });
   });
 
   it("stop when the SDK closes, with the Task in the error", async () => {

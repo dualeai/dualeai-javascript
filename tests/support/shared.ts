@@ -1,5 +1,6 @@
 // What several test files need.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { TIMING, type Timing } from "../../dist/context.js";
 import { connectedSdk } from "../../dist/sdk.js";
 import { hostBeside } from "../../dist/tools/start.js";
@@ -12,6 +13,12 @@ export const quiet: Logger = {
   warn: () => undefined,
   error: () => undefined,
 };
+
+const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+  version: string;
+};
+/** How the SDK names itself in each request and each WebSocket. */
+export const USER_AGENT = `dualeai-js/${version}`;
 
 /** What the SDK logs of its roots at the first call. A logger that tests another line leaves it out. */
 export const ROOTS_LINE = "The SDK uses only the keys that these roots signed";
@@ -63,8 +70,8 @@ export async function withGlobals(values: Record<string, unknown>, work: () => u
   }
 }
 
-/** The timers that still run after `work`, among those that it started. `work` can read how many run so far. */
-export async function timersLeft(work: (running: () => number) => Promise<void>): Promise<number> {
+/** The timers that still run after `work`, among those that it started. */
+export async function timersLeft(work: () => Promise<void>): Promise<number> {
   const real = {
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
@@ -96,7 +103,7 @@ export async function timersLeft(work: (running: () => number) => Promise<void>)
     },
   });
   try {
-    await work(() => running.size);
+    await work();
     return running.size;
   } finally {
     Object.assign(globalThis, real);

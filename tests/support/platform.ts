@@ -24,7 +24,7 @@ import { type WebSocket, WebSocketServer } from "ws";
 import type { Service } from "../../dist/events/transport.js";
 import { platformTokenPlatformTokenIssueRequestSchema } from "../../dist/models/platform-token.zod.js";
 import { KEYS, type SignedKey } from "./keys.ts";
-import { problem } from "./shared.ts";
+import { problem, USER_AGENT } from "./shared.ts";
 import { type Link, ToolCalls } from "./tool-calls.ts";
 
 /** One request that the platform opened. */
@@ -373,8 +373,9 @@ export async function startPlatform(tls?: { readonly key: string; readonly cert:
       const { authority, path } = asked.head;
       const headers = namedFields(asked.head.headers);
       const names = Object.keys(headers).toSorted().join();
-      if (authority !== host || names !== "sec-websocket-version,user-agent") {
-        throw new Error(`Not the opening of a host: ${authority}${path} with ${names}`);
+      const agent = headers["user-agent"];
+      if (authority !== host || names !== "sec-websocket-version,user-agent" || agent !== USER_AGENT) {
+        throw new Error(`Not the opening of a host: ${authority}${path} with ${names}, by ${String(agent)}`);
       }
       const answer = await answerTo({
         service: "http-bridge",

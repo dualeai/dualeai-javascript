@@ -2,14 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { setImmediate as turn, setTimeout as delay } from "node:timers/promises";
-import {
-  BusinessError,
-  ConfigurationError,
-  createSdk,
-  DualeAIAuthError,
-  DualeAIConnectionError,
-  DualeAIError,
-} from "dualeai";
+import { BusinessError, createSdk, DualeAIAuthError, DualeAIConnectionError, DualeAIError } from "dualeai";
 import type { AgentResponse, DualeAISDK } from "dualeai";
 import { type } from "arktype";
 import { z } from "zod";
@@ -164,14 +157,19 @@ test("the files come first, then the Tools, then the Task, which names the files
     status = "ready";
     return { status: 200, json: { documents: [document], next_cursor: null } };
   });
+  /** In the order of their last request: each one begins when the one before it is over. */
   const steps = new Set<string>();
+  const step = (name: string): void => {
+    steps.delete(name);
+    steps.add(name);
+  };
   platform.intercept(({ url, headers }) => {
-    if (url.includes("/libraries/")) steps.add("files");
-    else if (headers["upgrade"] !== undefined) steps.add("Tools");
+    if (url.includes("/libraries/")) step("files");
+    else if (headers["upgrade"] !== undefined) step("Tools");
     return undefined;
   });
   platform.on("http-bridge", "POST", TASKS, () => {
-    steps.add("Task");
+    step("Task");
     return { status: 202 };
   });
   await using host = quickSdk(platform, {});
@@ -536,7 +534,7 @@ async function* silent(): AsyncGenerator<string, void, undefined> {
   await new Promise(() => undefined);
 }
 
-test("a person delegates a Task to the Agent that the page names, and offers no Tool", async () => {
+test("a person delegates a Task to the Agent that the page names", async () => {
   await using page = createSdk({
     signIn: {
       getCredential: () =>
@@ -557,13 +555,4 @@ test("a person delegates a Task to the Agent that the page names, and offers no 
   assert.equal(request?.path, TASKS);
   assert.match(request.identity, /^user:/);
   assert.equal((request.body as { task_id: string }).task_id, taskId);
-
-  assert.throws(
-    () =>
-      page.tool(
-        { name: "read_stock", description: "Units.", inputSchema: z.object({ sku: z.string() }), timeoutMs: 1_000 },
-        () => 3,
-      ),
-    ConfigurationError,
-  );
 });

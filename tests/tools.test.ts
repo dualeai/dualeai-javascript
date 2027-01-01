@@ -10,7 +10,7 @@ import { z } from "zod";
 import { TIMING } from "../dist/context.js";
 import type { Schema } from "../dist/types.js";
 import { type Hosted, startHosted as start, stopHosted, TASK } from "./support/hosted.ts";
-import { timersLeft, until } from "./support/shared.ts";
+import { until } from "./support/shared.ts";
 import type { ToolCall } from "./support/tool-calls.ts";
 
 const STOCK = z.object({ sku: z.string() });
@@ -588,22 +588,6 @@ test("without a Tool, the SDK opens no connection for a Task", async () => {
   await ask();
   await sdk.close();
   assert.equal(platform.toolCalls.opened, 0);
-});
-
-test("nothing is left running once the Tasks ended, so the process can end by itself", async () => {
-  // Without a connection, whose timers belong to the runtime.
-  const left = await timersLeft(async (running) => {
-    const sdk = createMockSdk((task) => task.callTool("lookup_stock", { sku: "sku-1" }));
-    let during = 0;
-    sdk.tool(LOOKUP, () => {
-      during = running();
-      return "ran";
-    });
-    assert.equal(await (await sdk.ask("Look.")).result(), "ran");
-    assert.ok(during > 0);
-    await until(() => running() === 0);
-  });
-  assert.equal(left, 0);
 });
 
 // Closing

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import { inspect, promisify } from "node:util";
 import { gzipSync } from "node:zlib";
@@ -11,17 +10,12 @@ import { httpTransport } from "../dist/events/http-transport.js";
 import type { OutgoingRequest, Transport } from "../dist/events/transport.js";
 import { BusinessError, DualeAIAuthError, DualeAIConnectionError, DualeAIError } from "../dist/exceptions.js";
 import { nowhere, refused, startPlatform, TASKS, type Platform } from "./support/platform.ts";
-import { problem, quickSdk, quiet } from "./support/shared.ts";
+import { problem, quickSdk, quiet, USER_AGENT } from "./support/shared.ts";
 
 const EXCHANGE = "https://platform.test/profile/v1/raw/platform-token";
 const BRIDGE = "https://platform.test/http-bridge/v1/hpke";
 const MEBIBYTE = 1024 * 1024;
 const waiting = new AbortController().signal;
-const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as {
-  version: string;
-};
-/** How the SDK names itself. */
-const AGENT = `dualeai-js/${version}`;
 
 let platform: Platform;
 let transport: Transport;
@@ -88,7 +82,7 @@ test("a service reads the request that was given, and its answer comes back", as
       service: "http-bridge",
       method: "POST",
       path: TASKS,
-      headers: { "content-type": "application/json", "user-agent": AGENT },
+      headers: { "content-type": "application/json", "user-agent": USER_AGENT },
       body: { objective: "Compare the offers — été 🚚", files: [] },
       identity: "service_account:stock-desk",
     },
@@ -112,14 +106,14 @@ test("a stream gives its events as they come, and asks for the ones after the la
     gate.resolve(undefined); // the second event leaves only after the first was read
   }
   assert.equal(texts.join(""), "id: 8\ndata: first\n\nid: 9\ndata: second\n\n");
-  assert.deepEqual(platform.received[0]?.headers, { "last-event-id": "7", "user-agent": AGENT });
+  assert.deepEqual(platform.received[0]?.headers, { "last-event-id": "7", "user-agent": USER_AGENT });
 });
 
 test("on the way, a request shows the SDK and nothing of its content", async () => {
   await send(transport, TASKS, { method: "POST", body: { objective: "a secret plan" } });
   assert.deepEqual(sent(), { exchanges: 1, keys: 1, requests: 1 });
   for (const { url, headers, body } of platform.outer) {
-    assert.equal(headers["user-agent"], AGENT, url);
+    assert.equal(headers["user-agent"], USER_AGENT, url);
     assert.equal(headers["authorization"], url === EXCHANGE ? `Bearer ${platform.token}` : undefined);
     const seen = url + Buffer.from(body).toString("latin1");
     for (const secret of ["a secret plan", "/tasks", platform.token]) assert.ok(!seen.includes(secret), url);

@@ -17,14 +17,20 @@ const TOKEN = "dualeai_test-token";
 let platform: Platform;
 /** The other addresses that the SDK asked. None is reached: each request is refused here. */
 let elsewhere: string[];
+/** How many requests took a credential to the platform, counted before it answers. */
+let credentialsSent: number;
 beforeEach(async () => {
   platform = await startPlatform();
   platform.on("libraries", "GET", "/v1/hpke/tenants/acme", () => ({ status: 200, json: { libraries: [] } }));
   elsewhere = [];
+  credentialsSent = 0;
   const toPlatform = globalThis.fetch;
   globalThis.fetch = (input, init) => {
     const { origin } = new URL(input instanceof Request ? input.url : input);
-    if (origin === platform.endpoint) return toPlatform(input, init);
+    if (origin === platform.endpoint) {
+      if (new Headers(init?.headers).has("authorization")) credentialsSent += 1;
+      return toPlatform(input, init);
+    }
     elsewhere.push(origin);
     return Promise.resolve(new Response(null, { status: 403 }));
   };
@@ -85,9 +91,8 @@ test("a token option without a value is refused at the first call, and never rep
       message: /"token" has no value/,
     });
   }
-  // TODO: this fails now and then, since the SDK reads the public key of the service while it refuses the token. Ask that
-  // no credential left, not that nothing left.
-  assert.equal(platform.outer.length, 0);
+  // The public key of the service is read meanwhile, which needs no credential.
+  assert.equal(credentialsSent, 0);
 });
 
 test("without any token, the first call says what to set", async () => {
@@ -288,7 +293,8 @@ test("a service token is refused in a page and in a web worker of a page, never 
     });
   }
   // From another place than the option, at the first call.
-  process.env["DUALEAI_TOKEN"] = TOKEN;
+  process.env["DUALEAI_TOKEN"] = platform.token;
+  process.env["DUALEAI_ENDPOINT"] = platform.endpoint;
   const sdk = createSdk();
   await withGlobals(PAGE, () => assert.rejects(sdk.libraries.list(), refusal));
 
@@ -302,7 +308,7 @@ test("a service token is refused in a page and in a web worker of a page, never 
       assert.doesNotThrow(() => createSdk({ token: TOKEN }), name);
     });
   }
-  assert.equal(platform.outer.length, 0);
+  assert.equal(credentialsSent, 0);
 });
 
 test("a person signs in anywhere, for one Agent of one Tenant", async () => {
