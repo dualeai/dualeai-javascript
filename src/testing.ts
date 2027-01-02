@@ -313,7 +313,7 @@ class MockHost implements ToolHost {
         const { output } = outcome;
         // Duale AI refuses a result that is too long.
         resultMessage(name, { type: "result", tool_call_id: toolCallId, run: 1, result: { type: "success", output } });
-        return output;
+        return throughJson(output) as JsonObject | string;
       }
     } catch (error) {
       outcome = { type: "failure", error };
