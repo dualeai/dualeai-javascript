@@ -8,11 +8,16 @@ rmSync("dist", { recursive: true, force: true });
 execFileSync(process.execPath, ["node_modules/typescript/bin/tsc"], { stdio: "inherit" });
 
 // esbuild, which also bundles for Wrangler, takes Zod whole for `import { z }`, with its messages in every language. For
-// `import * as z` it takes only the parts that the SDK uses.
+// `import * as z` it takes only the parts that the SDK uses. It would also keep every generated schema, read or not, since
+// it cannot know that the calls that build one do nothing else: a function around them, marked `@__PURE__`, says so.
 for (const file of readdirSync("dist", { recursive: true })) {
   if (!file.endsWith(".js")) continue;
-  const text = readFileSync(`dist/${file}`, "utf8");
-  writeFileSync(`dist/${file}`, text.replace('import { z } from "zod";', 'import * as z from "zod";'));
+  let text = readFileSync(`dist/${file}`, "utf8").replace('import { z } from "zod";', 'import * as z from "zod";');
+  if (file.endsWith(".zod.js")) {
+    // Each schema is one expression: its statement ends at the first ";" that closes a line.
+    text = text.replace(/^(export const \w+ =) ([^]+?);$/gm, "$1 /* @__PURE__ */ (() => ($2))();");
+  }
+  writeFileSync(`dist/${file}`, text);
 }
 
 const { version } = JSON.parse(readFileSync("package.json", "utf8"));
@@ -34,15 +39,20 @@ for (const folder of ["dist", "_wasm"]) {
 }
 
 // The WebAssembly travels inside JavaScript too, so that a bundle of one file still finds it. Workers do not compile
-// WebAssembly while they run: there it must arrive as an import, which the tool that deploys compiles.
+// WebAssembly while they run: there it must arrive as an import, which the tool that deploys compiles. Each form is a
+// function, so that the import of the package alone decodes nothing.
 const wasm = "hpke-http/_wasm/browser/hpke_http_wasm_bg.wasm";
-writeFileSync("dist/wasm-workerd.js", `import wasm from "./${wasm}";\nexport default wasm;\n`);
+writeFileSync("dist/wasm-workerd.js", `import wasm from "./${wasm}";\nexport default () => wasm;\n`);
 writeFileSync(
   "dist/wasm-inline.js",
-  `const text = atob("${readFileSync(`dist/${wasm}`).toString("base64")}");\n` +
-    "const wasm = new Uint8Array(text.length);\n" +
-    "for (let i = 0; i < text.length; i += 1) wasm[i] = text.charCodeAt(i);\n" +
-    "export default wasm;\n",
+  `// Node 24 and older browsers lack the first one, and no browser has the second one.
+const bytesOf = (text) =>
+  Uint8Array.fromBase64?.(text) ??
+  globalThis.Buffer?.from(text, "base64") ??
+  Uint8Array.from(atob(text), (character) => character.charCodeAt(0));
+// An argument, since the minifier of Bun writes a constant text again wherever it is read. Nothing enforces this.
+export default () => bytesOf("${readFileSync(`dist/${wasm}`).toString("base64")}");
+`,
 );
 
 // Inside JavaScript too, so that a bundle of one file still finds them. PEM public key blocks and nothing else,
@@ -71,7 +81,7 @@ const { outputFiles } = await build({
       setup({ onResolve, onLoad }) {
         onResolve({ filter: /^#wasm$/ }, () => ({ path: "wasm", namespace: "thread" }));
         onLoad({ filter: /.*/, namespace: "thread" }, () => ({
-          contents: 'export default process.getBuiltinModule("node:worker_threads").workerData.wasm;',
+          contents: 'export default () => process.getBuiltinModule("node:worker_threads").workerData.wasm;',
         }));
       },
     },
