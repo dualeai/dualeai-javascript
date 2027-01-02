@@ -1,5 +1,5 @@
 import type { Context } from "./context.js";
-import { abortable, eitherSignal, settlesWithin, taskFailure, wait } from "./events/client.js";
+import { abortable, eitherSignal, settlesWithin, taskFailure } from "./events/client.js";
 import type { TaskEnd } from "./events/client.js";
 import { textSteps } from "./events/text.js";
 import { DualeAIError } from "./exceptions.js";
@@ -89,7 +89,7 @@ async function* pageBlocks(
   let end: TaskEnd | null = null;
   let sent: string | null = null;
   try {
-    const steps = textSteps(context, taskId, signal);
+    const steps = textSteps(context, taskId, signal, context.timing.stepMs);
     while (end === null) {
       const next = steps.next();
       while (!(await settlesWithin(next, lifeMs))) yield SIGN_OF_LIFE;
@@ -99,7 +99,6 @@ async function* pageBlocks(
       } else if (reader.isText) {
         sent = JSON.stringify(value);
         yield `data: ${sent}\n\n`;
-        await wait(context.timing.stepMs, signal);
       }
     }
   } catch (error) {

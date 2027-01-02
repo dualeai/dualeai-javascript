@@ -208,7 +208,7 @@ export function agentResponse<T>(shared: Shared, taskId: string, reader: ResultR
     async *streamText(options) {
       const signal = signalOf("streamText()", options);
       if (!reader.isText) throw new TypeError("This Task gives data, not text: call result().");
-      const { end, shown } = yield* textSteps(context, taskId, signal);
+      const { end, shown } = yield* textSteps(context, taskId, signal, 0);
       const text = String(await reader.read(completed(end, taskId), taskId));
       if (text !== shown) yield text;
     },

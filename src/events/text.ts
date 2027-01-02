@@ -1,5 +1,5 @@
 import type { Context } from "../context.js";
-import { eitherSignal, followTask } from "./client.js";
+import { eitherSignal, followTask, wait } from "./client.js";
 import type { TaskEnd } from "./client.js";
 
 /** The end of a Task, and the last text that came before it. */
@@ -8,11 +8,15 @@ interface LastStep {
   readonly shown: string;
 }
 
-/** The whole text so far, each time it changes: the pieces that are already here make one step. */
+/**
+ * The whole text so far, each time it changes. After a step, the next one waits for `stepMs`: the pieces that come
+ * meanwhile make one step. No step comes once the Task has ended: its result is the final text.
+ */
 export async function* textSteps(
   context: Context,
   taskId: string,
   given: AbortSignal | undefined,
+  stepMs: number,
 ): AsyncGenerator<string, LastStep, undefined> {
   const left = new AbortController();
   let generation = 0;
@@ -33,15 +37,26 @@ export async function* textSteps(
     }
     changed.resolve(undefined);
   });
-  // Lets the pieces that are already here arrive.
-  const soon = () => new Promise<undefined>((resolve) => setTimeout(resolve, 0, undefined));
+  // Heard once: a race with `ending` at each step would keep something of every step until the end.
+  const over = new AbortController();
+  const end = (): void => {
+    changed.resolve(undefined);
+    over.abort();
+  };
+  ending.then(end, end);
   let shown = "";
+  /** When the next step may come, by the clock of `performance`. */
+  let due = 0;
   try {
     for (;;) {
-      const end = await Promise.race([ending, changed.promise.then(soon)]);
-      if (end !== undefined) return { end, shown };
+      await changed.promise;
+      // At least a turn, which lets the pieces that are already here arrive.
+      await wait(Math.max(0, due - performance.now()), over.signal).catch(() => undefined);
+      if (over.signal.aborted) return { end: await ending, shown };
       changed = Promise.withResolvers();
-      if (text !== shown) yield (shown = text);
+      if (text === shown) continue;
+      yield (shown = text);
+      due = performance.now() + stepMs;
     }
   } finally {
     left.abort();
