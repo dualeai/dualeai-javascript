@@ -57,6 +57,6 @@ export interface Transport {
   send(service: Service, request: (target: Target) => OutgoingRequest, signal: AbortSignal): Promise<Response>;
   /** Sends one part of a file to the address that Duale AI signed. Never quotes that address in an error. */
   put(url: string, part: Blob, signal: AbortSignal): Promise<Response>;
-  /** Ends the request of a key that still runs, and forgets the keys. No call comes after it. */
+  /** Ends the request of a key that still runs. No call comes after it. */
   close(): void;
 }

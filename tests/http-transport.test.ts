@@ -10,7 +10,7 @@ import { httpTransport } from "../dist/events/http-transport.js";
 import type { OutgoingRequest, Transport } from "../dist/events/transport.js";
 import { BusinessError, DualeAIAuthError, DualeAIConnectionError, DualeAIError } from "../dist/exceptions.js";
 import { nowhere, refused, startPlatform, TASKS, type Platform } from "./support/platform.ts";
-import { problem, quickSdk, quiet, USER_AGENT } from "./support/shared.ts";
+import { problem, quickSdk, quiet, USER_AGENT, withGlobals } from "./support/shared.ts";
 
 const EXCHANGE = "https://platform.test/profile/v1/raw/platform-token";
 const BRIDGE = "https://platform.test/http-bridge/v1/hpke";
@@ -488,6 +488,91 @@ test("two tokens in one process never act for each other", async () => {
   assert.equal(sent().exchanges, 2);
 });
 
+test("the SDK objects of one token share the key of a service, also after one of them is closed", async () => {
+  for (let i = 0; i < 3; i += 1) {
+    const own = open(platform.token);
+    assert.equal((await send(own, "/v1/hpke/none")).status, 404);
+    own.close();
+  }
+  assert.deepEqual(sent(), { exchanges: 1, keys: 1, requests: 3 });
+  // One of them asks for the new key of the service, and the other finds it.
+  platform.rotateKey();
+  for (const own of [open(platform.token), open(platform.token)]) {
+    assert.equal((await send(own, "/v1/hpke/none")).status, 404);
+  }
+  assert.equal(sent().keys, 2);
+});
+
+test("a token that is refused costs no key to the SDK objects of another one", async () => {
+  const other = open(platform.tokenOf("night-desk"));
+  await send(other, "/v1/hpke/none");
+  // Once a request was refused, no key comes any more.
+  let isRefused = false;
+  platform.intercept(({ method, url }) => {
+    if (url !== BRIDGE) return undefined;
+    if (method === "GET") return isRefused ? { status: 503 } : undefined;
+    isRefused = true;
+    return { status: 422 };
+  });
+  await failureOf(send(transport, "/v1/hpke/none"));
+  platform.intercept(({ method }) => (method === "GET" ? { status: 503 } : undefined));
+  assert.equal((await send(other, "/v1/hpke/none")).status, 404);
+});
+
+test("an SDK object that closes at any moment while its key arrives leaves the others a key that works", async () => {
+  const toPlatform = globalThis.fetch;
+  // One step later each time, until the close comes too late to end the call.
+  for (let steps = 0, isSent = false; !isSent; steps += 1) {
+    const token = platform.tokenOf(`closes-after-${steps}`);
+    const own = open(token);
+    globalThis.fetch = async (input, init) => {
+      const response = await toPlatform(input, init);
+      if (init?.method !== "GET" || hrefOf(input) !== BRIDGE) return response;
+      const whole = new Response(await response.arrayBuffer(), response);
+      void (async () => {
+        for (let step = 0; step < steps; step += 1) await Promise.resolve();
+        own.close();
+      })();
+      return whole;
+    };
+    try {
+      isSent = await send(own, "/v1/hpke/none").then(
+        () => true,
+        () => false,
+      );
+    } finally {
+      globalThis.fetch = toPlatform;
+    }
+    assert.equal((await send(open(token), "/v1/hpke/none")).status, 404, `closed after ${steps} steps`);
+  }
+});
+
+test("each call of one moment leaves before the next one is encrypted, and other work goes on in between", async () => {
+  await send(transport, "/v1/hpke/none");
+  // What else the process does: one piece of work each time that the thread is free.
+  let pieces = 0;
+  let isOver = false;
+  const work = (): void => {
+    pieces += 1;
+    if (!isOver) setImmediate(work);
+  };
+  const before: number[] = [];
+  const toPlatform = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    before.push(pieces);
+    return toPlatform(input, init);
+  };
+  work();
+  try {
+    await twenty();
+  } finally {
+    isOver = true;
+    globalThis.fetch = toPlatform;
+  }
+  assert.equal(before.length, 20);
+  assert.equal(new Set(before).size, 20, `pieces of work before each request: ${before.join()}`);
+});
+
 test("closing the SDK ends the request of a key that still runs", async () => {
   platform.intercept(({ method, url }) =>
     method === "GET" && url === BRIDGE ? new Promise(() => undefined) : undefined,
@@ -506,7 +591,7 @@ test("closing the SDK ends the request of a key that still runs", async () => {
   assert.match((await call).message, /The SDK was closed/);
 });
 
-test("on Workers, no call waits for the connection of another one", async (t) => {
+test("on Workers, no call waits for another one", async (t) => {
   const real = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   assert.ok(real);
   Object.defineProperty(globalThis, "navigator", { value: { userAgent: "Cloudflare-Workers" }, configurable: true });
@@ -517,8 +602,8 @@ test("on Workers, no call waits for the connection of another one", async (t) =>
   const two = [1, 2].map(() => send(transport, `${TASKS}/task-0001`));
   for (const { status } of await Promise.all(two)) assert.equal(status, 200);
   assert.deepEqual(sent(), { exchanges: 2, keys: 2, requests: 2 });
-  // What arrived is shared.
-  await twenty();
+  // What arrived is shared, and no call waits for the turn of another one, whose timers can be gone.
+  await withGlobals({ setImmediate: () => undefined }, twenty);
   assert.deepEqual(sent(), { exchanges: 2, keys: 2, requests: 22 });
 });
 

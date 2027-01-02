@@ -3,7 +3,7 @@
 import type { HostTiming } from "../context.js";
 import { answerError, CHECK_THE_AGENT, parseJson, refusal, settlesWithin } from "../events/client.js";
 import { ClockError, CrowdedError, httpTransport, transportError } from "../events/http-transport.js";
-import type { HttpTransport, Trust } from "../events/http-transport.js";
+import type { HttpTransport, ServiceKeys, Trust } from "../events/http-transport.js";
 import { lost, unreachable } from "../events/transport.js";
 import { BusinessError, ConfigurationError, DualeAIAuthError, DualeAIError } from "../exceptions.js";
 import type {
@@ -651,6 +651,8 @@ class Exchange {
     this.#transport = this.#newTransport();
   }
   #newTransport(): HttpTransport {
+    // Not those of the credential, which outlive this transport: a new one reads the key of the service again.
+    const keys: ServiceKeys = new Map();
     return httpTransport({
       trust: async () => {
         // The thread has its own copy, which checks the key.
@@ -658,7 +660,7 @@ class Exchange {
         return this.#facts;
       },
       agentId: () => undefined,
-      credentials: this.#credentials,
+      credentials: { ...this.#credentials, keys: () => keys },
     });
   }
 
