@@ -58,6 +58,8 @@ class Libraries {
   };
   /** Answers in the place of the creation of a document. */
   create: ((request: NewDocument) => Answer | undefined) | undefined;
+  /** The most documents of a page. By default one, so that a reader of the first page alone is wrong. */
+  pageSize = 1;
   uploadUrl = "https://storage.test";
   readonly #platform: Platform;
   readonly #uploads = new Map<string, number>();
@@ -136,12 +138,14 @@ class Libraries {
     return { document_id, library_id, status: "queued", location: `documents/${document_id}` };
   }
 
-  /** One document on each page, so that a reader of the first page alone is wrong. */
   #list({ path }: Received): Answer {
-    const cursor = new URL(path, "https://platform.test").searchParams.get("cursor") ?? "&+0";
+    const query = new URL(path, "https://platform.test").searchParams;
+    const cursor = query.get("cursor") ?? "&+0";
     assert.match(cursor, /^&\+\d+$/, "the cursor came back changed");
     const index = Number(cursor.slice(2));
-    const page = this.documents.slice(index, index + 1);
+    // A hundred when nobody asks for more, as Duale AI does.
+    const end = index + Math.min(this.pageSize, Number(query.get("limit") ?? 100));
+    const page = this.documents.slice(index, end);
     page.forEach(this.read);
     const documents = page.map((document) => ({
       ...document,
@@ -153,7 +157,7 @@ class Libraries {
     }));
     return {
       status: 200,
-      json: { documents, next_cursor: index + 1 < this.documents.length ? `&+${index + 1}` : null },
+      json: { documents, next_cursor: end < this.documents.length ? `&+${end}` : null },
     };
   }
 
@@ -453,6 +457,14 @@ test("one call sends parts together, never more than a Worker can", () =>
     assert.ok(most > 1 && most <= 6, `${most} at once`);
   }));
 
+test("the Library of a new Task is not searched for files that an earlier try sent", () =>
+  inWorld(async ({ sdk, platform }) => {
+    await sdk.ask("Read it.", { files: [{ data: new Blob(["a"]), filename: "a.txt" }] });
+    const first = (wanted: string): number =>
+      platform.received.findIndex(({ method, path }) => method === wanted && path.includes(`/${LIBRARY}/documents`));
+    assert.ok(first("GET") > first("POST"));
+  }));
+
 // The same request, sent again
 
 test("the same request, sent again, uploads nothing and says the same", () =>
@@ -524,6 +536,19 @@ test("a document that was created, then read before its lost answer came again, 
     assert.equal(tries, 2);
     assert.equal(sent().uploads, 2);
     assert.equal(attachment?.key, libraries.documents[1]?.document_id);
+  }));
+
+test("the documents of a Library come in few requests", () =>
+  inWorld(async ({ attach, libraries, platform }) => {
+    libraries.pageSize = Infinity;
+    const one = { library_id: LIBRARY, filename: "old.txt", description: null, size_bytes: 1, tags: {}, failure: null };
+    // As many as Duale AI gives at once: https://duale.ai/en/docs/libraries/limits#what-a-listing-or-a-preview-returns
+    const old = Array.from({ length: 500 }, () => ({ ...one, document_id: randomUUID(), status: "ready" as const }));
+    libraries.documents.push(...old);
+    await attach([{ data: new Blob(["a"]), filename: "a.txt" }]);
+    const upload = platform.received.findIndex(({ path }) => path.endsWith("/document-uploads"));
+    const lists = platform.received.slice(0, upload).filter(({ method }) => method === "GET");
+    assert.equal(lists.length, 1);
   }));
 
 test("another conflict stays an error", () =>
@@ -640,12 +665,13 @@ test("a call that fails before a file leaves names the Task, so that it can be s
     await assert.rejects(work, { name: "DualeAIConnectionError", taskId: TASK, retryable: true });
   }));
 
-test("a refused permission stays an error of access", () =>
-  inWorld(async ({ sdk, platform }) => {
+test("a refused permission stays an error of access, and no other file starts", () =>
+  inWorld(async ({ sdk, platform, sent }) => {
     const json = problem(403, "AUTHORIZATION_FAILED", "library:upload is missing");
     platform.on("libraries", "POST", "/v1/hpke/tenants/acme/document-uploads", () => ({ status: 403, json }));
-    const work = sdk.libraries.upload(LIBRARY, [{ data: new Blob(["a"]), filename: "a.txt" }]);
-    await assert.rejects(work, DualeAIAuthError);
+    const files = Array.from({ length: 50 }, () => ({ data: new Blob(["a"]), filename: "a.txt" }));
+    await assert.rejects(sdk.libraries.upload(LIBRARY, files), DualeAIAuthError);
+    assert.ok(sent().uploads < files.length, "the other files were still sent");
   }));
 
 for (const moment of ["travels", "is read"]) {

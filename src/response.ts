@@ -67,7 +67,8 @@ export async function handOver(
   checkRequest(request(undefined));
 
   const { context, tools } = shared;
-  const attachments = files === undefined ? undefined : await attachFiles(context, taskId, files, signal);
+  const task = { taskId, isNew: options?.taskId === undefined };
+  const attachments = files === undefined ? undefined : await attachFiles(context, task, files, signal);
   const hosted = await tools.host(taskId, signal).catch((error: unknown) => {
     signal?.throwIfAborted();
     // Several calls can wait for the same Tools: each caller learns its own Task.

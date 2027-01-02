@@ -23,8 +23,13 @@ import { nodeCrypto, nodeFs } from "./runtime.js";
 import type { FileInput, FilePath, LibraryDocumentReceipt } from "./types.js";
 import { isObject, readWire, toHex } from "./wire.js";
 
-/** How many files of one call are sent at once, and how many parts of them. */
-const AT_ONCE = 6;
+/** How many parts of the files of one call are sent at once: Workers open no more connections. */
+const PARTS_AT_ONCE = 6;
+/**
+ * How many files of one call are sent at once: a small one spends its time waiting for three answers, one after the other.
+ * Twice as many could be more requests than Duale AI takes from one address.
+ */
+const FILES_AT_ONCE = 12;
 
 // The tag that `ask()` puts on a document: the SHA-256 of its bytes. The same request, sent again, finds it.
 const HASH_TAG = "sha256";
@@ -66,11 +71,12 @@ interface Destination {
 
 /**
  * Sends the files of a Task to the Library of that Task, waits until Duale AI has read them all, and gives what the
- * request says of them. A file that this Library already holds is not sent again.
+ * request says of them. A file that this Library already holds is not sent again. `isNew`: nobody used this Task ID before,
+ * so its Library holds nothing.
  */
 export async function attachFiles(
   context: Context,
-  taskId: string,
+  { taskId, isNew }: { readonly taskId: string; readonly isNew: boolean },
   files: readonly FileInput[],
   signal: AbortSignal | undefined,
 ): Promise<Attachment[]> {
@@ -87,7 +93,7 @@ export async function attachFiles(
     { read: (value) => readWire(libraryLibraryWithRevisionSchema, value, "a Library"), taskId, signal },
   );
   const to: Destination = { context, libraryId, taskId, signal };
-  const receipts = await sendEach(opened, await documentsOf(to), to);
+  const receipts = await sendEach(opened, isNew ? [] : await documentsOf(to), to);
 
   await poll(context, signal, async () => {
     const documents = new Map((await documentsOf(to)).map((document) => [document.document_id, document]));
@@ -136,7 +142,10 @@ function libraryPath(tenantId: string, path: readonly string[]): string {
   return ["/v1/hpke/tenants", tenantId, ...path].join("/");
 }
 
-/** Reads until `read` gives an answer: often at first, because Duale AI reads a small file in seconds. */
+/**
+ * Reads until `read` gives an answer: often at first, because Duale AI reads a small file in seconds. The waits grow
+ * slowly: an answer is seen soon after it is there, for few more reads.
+ */
 export async function poll<T>(
   context: Context,
   signal: AbortSignal | undefined,
@@ -144,26 +153,26 @@ export async function poll<T>(
 ): Promise<T> {
   const until = eitherSignal(context.closed, signal);
   const longest = context.timing.documentPollMs;
-  for (let pause = longest / 8; ; pause = Math.min(pause * 2, longest)) {
+  for (let pause = longest / 8; ; pause = Math.min(pause * 1.2, longest)) {
     const answer = await read();
     if (answer !== undefined) return answer;
     await wait(pause, until);
   }
 }
 
-/** Every document of the Library. */
+/** Every document of the Library, in the largest pages that Duale AI gives. */
 async function documentsOf({ context, libraryId, taskId, signal }: Destination): Promise<PublicIndexedDocument[]> {
   const documents: PublicIndexedDocument[] = [];
-  let query = "";
+  let cursor = "";
   for (;;) {
-    const page: LibraryDocumentPage = await libraryCall(context, "GET", [libraryId, `documents${query}`], {
+    const page: LibraryDocumentPage = await libraryCall(context, "GET", [libraryId, `documents?limit=500${cursor}`], {
       read: (value) => readWire(libraryLibraryDocumentPageSchema, value, "the documents of a Library"),
       taskId,
       signal,
     });
     documents.push(...page.documents);
     if (page.next_cursor === null) return documents;
-    query = `?cursor=${encodeURIComponent(page.next_cursor)}`;
+    cursor = `&cursor=${encodeURIComponent(page.next_cursor)}`;
   }
 }
 
@@ -261,7 +270,7 @@ async function sendEach(
   held: readonly PublicIndexedDocument[],
   to: Destination,
 ): Promise<readonly LibraryDocumentReceipt[]> {
-  const [turns, partTurns] = [new Turns(), new Turns()];
+  const [turns, partTurns] = [new Turns(FILES_AT_ONCE), new Turns(PARTS_AT_ONCE)];
   const receipts = files.map((): LibraryDocumentReceipt | undefined => undefined);
   const failures: { readonly error: unknown; readonly filename: string }[] = [];
   const work = files.map((file, index) =>
@@ -366,8 +375,12 @@ function sendPart(
 
 /** Lets some works run at once. The others wait for their turn. */
 class Turns {
-  #free = AT_ONCE;
+  #free: number;
   readonly #waiting: (() => void)[] = [];
+
+  constructor(atOnce: number) {
+    this.#free = atOnce;
+  }
 
   async run<T>(work: () => Promise<T>): Promise<T> {
     if (this.#free > 0) this.#free -= 1;
