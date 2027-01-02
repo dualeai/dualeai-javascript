@@ -338,6 +338,18 @@ test("a text that arrives in many small pieces is not sent whole for each of the
   assert.ok(blocks.length > 2 && blocks.length < whole.length / 2, `${blocks.length} messages`);
 });
 
+test("says done once the Task ends, without the pause between two messages", async (t) => {
+  const duale = new LiveTask().write("So far");
+  // Longer than any test may take.
+  const { sdk } = await start(t, [duale], { stepMs: 120_000 });
+  const page = blocksOf(await sdk.openTask(TASK_ID).toResponse());
+  await page.next();
+  assert.equal((await page.next()).value, 'data: "So far"\n\n');
+  duale.write(", and more").send(completed("So far, and more", null));
+  assert.equal((await page.next()).value, 'data: "So far, and more"\n\n');
+  assert.equal((await page.next()).value, DONE("completed"));
+});
+
 test("toResponse(res) waits for a page that reads slowly", async (t) => {
   const duale = new LiveTask();
   const { sdk } = await start(t, [duale], { stepMs: 1 });

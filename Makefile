@@ -42,6 +42,10 @@ test-func-bun: build
 test-func-node: build
 	node --test --test-timeout=60000 "tests/**/*.test.ts"
 
+# Not `test-bench: build`: CodSpeed simulates all that this target starts.
+test-bench:
+	node tests/benchmarks/sdk.bench.ts
+
 # Chrome and Safari, so it needs macOS.
 test-browser: build
 	bun scripts/test-browser.mjs

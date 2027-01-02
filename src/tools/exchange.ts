@@ -3,7 +3,7 @@
 import type { HostTiming } from "../context.js";
 import { answerError, CHECK_THE_AGENT, parseJson, refusal, settlesWithin } from "../events/client.js";
 import { ClockError, CrowdedError, httpTransport, transportError } from "../events/http-transport.js";
-import type { HttpTransport, Trust } from "../events/http-transport.js";
+import type { HttpTransport, ServiceKeys, Trust } from "../events/http-transport.js";
 import { lost, unreachable } from "../events/transport.js";
 import { BusinessError, ConfigurationError, DualeAIAuthError, DualeAIError } from "../exceptions.js";
 import type {
@@ -22,7 +22,7 @@ import type { CredentialProvider } from "../platform-token.js";
 import { machineName, nodeCrypto } from "../runtime.js";
 import { startEncryption } from "../trusted-roots.js";
 import type { Logger } from "../types.js";
-import { readWire } from "../wire.js";
+import { readWireAround } from "../wire.js";
 import { Connection, jsonBytes, PIECE_BYTES } from "./connection.js";
 import { packError, runKey } from "./port.js";
 import type { Port, ToExchange, ToFunctions, Wanted } from "./port.js";
@@ -484,7 +484,8 @@ class Exchange {
       const schema = INSTRUCTIONS.find((one) => one.shape.type.value === json.type);
       // A message of a later version.
       if (schema === undefined) return;
-      instruction = readWire<ToolHostInstruction>(schema, json, `"${String(json.type)}"`);
+      // Only an offer has an `input`: the arguments of its call.
+      instruction = readWireAround<ToolHostInstruction>(schema, json, `"${String(json.type)}"`, ["input"]);
     } catch (error) {
       // An offer that nobody confirms goes to another host.
       if (error instanceof DualeAIError) this.#log.error(error.message);
@@ -651,6 +652,8 @@ class Exchange {
     this.#transport = this.#newTransport();
   }
   #newTransport(): HttpTransport {
+    // Not those of the credential, which outlive this transport: a new one reads the key of the service again.
+    const keys: ServiceKeys = new Map();
     return httpTransport({
       trust: async () => {
         // The thread has its own copy, which checks the key.
@@ -658,7 +661,7 @@ class Exchange {
         return this.#facts;
       },
       agentId: () => undefined,
-      credentials: this.#credentials,
+      credentials: { ...this.#credentials, keys: () => keys },
     });
   }
 

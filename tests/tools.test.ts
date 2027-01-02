@@ -248,6 +248,16 @@ test("a result reaches the model exactly: text as it is, an object as it is, and
     [undefined, { result: null }],
     [[{ sku: "sku-1" }], { result: [{ sku: "sku-1" }] }],
     [{ at: new Date(0), left: undefined }, { at: "1970-01-01T00:00:00.000Z" }],
+    // What JSON writes in its own way.
+    [
+      new (class Order {
+        readonly units = 3;
+      })(),
+      { units: 3 },
+    ],
+    [{ id: { toJSON: (key: string) => `${key} 1042` } }, { id: "id 1042" }],
+    [[Object("3 units"), undefined], { result: ["3 units", null] }],
+    [JSON.parse('{ "__proto__": { "units": 3 } }'), JSON.parse('{ "__proto__": { "units": 3 } }')],
     // The same object twice is no loop.
     [
       { from: shared, to: shared },
@@ -297,6 +307,7 @@ test("a result is refused above the length that Duale AI counts, never below it"
     ["\u{1f4e6}".repeat(most / 2 + 1), null],
     // {"a": "…"}: nine characters around the text.
     [{ a: "x".repeat(most - 9) }, null],
+    [{ a: "x".repeat(most - 9), left: undefined }, null],
     [{ a: "x".repeat(most - 8) }, refusal("1,048,577")],
     // Duale AI writes "é" as six characters there, and a space after each "," and ":".
     [{ a: "é".repeat(174_759), b: 1 }, null],
@@ -336,11 +347,17 @@ test("a result that JSON would change in silence is refused, with its name", asy
   const cases: [unknown, RegExp][] = [
     [{ items: [{ price: Number.NaN }] }, /"price" is not a finite number/],
     [Number.POSITIVE_INFINITY, /"result" is not a finite number/],
+    [
+      new (class Order {
+        readonly price = Number.NaN;
+      })(),
+      /"price" is not a finite number/,
+    ],
     [{ id: 2 ** 53 }, /"id" .*text/],
     [{ id: 12n }, /"id" is a bigint: return it as text/],
     [nested(199), /The result holds more than 198 objects and lists inside one another: ask for a smaller part/],
     [[nested(197)], /more than 198 objects and lists/],
-    // Far more than JSON itself can write.
+    // Far more than some runtimes can write as JSON.
     [nested(100_000), /more than 198 objects and lists/],
     [loop, /circular|cyclic/],
     [{ file: new Uint8Array(3) }, /"file" is binary data/],
@@ -369,10 +386,10 @@ test("a result that JSON would change in silence is refused, with its name", asy
 });
 
 test("the model reads the name and the message of an error, and the logger gets all of it", async () => {
-  const thrown = new RangeError("No such\nwarehouse.", { cause: new Error("password=synthetic") });
+  const thrown = new RangeError("No such \r\n\n\twarehouse.", { cause: new Error("password=synthetic") });
   const outcome = await openTask();
   const { result, logged, call } = await outcome(() => Promise.reject(thrown));
-  assert.deepEqual(result, { type: "error", message: "RangeError: No such\nwarehouse." });
+  assert.deepEqual(result, { type: "error", message: "RangeError: No such \r\n\n\twarehouse." });
   const [entry] = logged;
   assert.equal(entry?.level, "error");
   assert.equal(entry.message, `"lookup_stock" failed after 0.0 s: RangeError: No such warehouse. ${whose(call)}`);

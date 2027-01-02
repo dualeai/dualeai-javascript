@@ -1,6 +1,6 @@
 // The roots that the SDK trusts: it uses the key of a service only when one of them signed it. By default, those of
 // Duale AI that this version ships; otherwise those of a file, for an installation of Duale AI that runs elsewhere.
-import { HpkeError, initialize, ServerKey } from "#hpke-http";
+import { HpkeError, initialize, isInitialized, ServerKey } from "#hpke-http";
 import SHIPPED_ROOTS from "#shipped-roots";
 import wasm from "#wasm";
 import { ConfigurationError, DualeAIConnectionError, type DualeAIError } from "./exceptions.js";
@@ -51,7 +51,7 @@ export async function fileRoots({ setting, path: given }: RootsFile): Promise<Tr
 /** Starts the encryption once in each thread that uses it: from bytes, or on Workers from a compiled module. */
 export async function startEncryption(): Promise<void> {
   try {
-    await initialize(wasm);
+    if (!isInitialized()) await initialize(wasm());
   } catch (cause) {
     const message =
       "The encryption of the SDK, which is WebAssembly, could not start. In a page, its content security policy needs 'wasm-unsafe-eval'.";

@@ -13,9 +13,25 @@ type Issue = core.$ZodIssue;
 export function readWire<T>(schema: ZodType<T>, value: unknown, what: string): T {
   const wrong = schema.safeParse(value).error?.issues.find((issue) => !isNew(issue, value));
   if (wrong !== undefined) throw unreadable(place(what, wrong.path));
-  // Not what the schema gives, which rebuilds an object without its prototype: a developer who compares or passes on a
-  // result would notice.
+  // Not what the schema gives, which rebuilds an object without its prototype: a developer who compares or passes on the
+  // tags of a Library would notice.
   return value as T;
+}
+
+/**
+ * `readWire()`, except what the object at `path` holds, if there is one: any JSON, which a customer or a model wrote. It
+ * came out of `JSON.parse`, and to check each value of a large one takes far longer than to parse it.
+ */
+export function readWireAround<T>(schema: ZodType<T>, value: unknown, what: string, path: readonly string[]): T {
+  readWire(schema, emptied(value, path), what);
+  return value as T;
+}
+
+/** The same value, with an empty object in place of the one at `path`. */
+function emptied(value: unknown, [key, ...inner]: readonly string[]): unknown {
+  if (!isObject(value) || Array.isArray(value)) return value;
+  if (key === undefined) return {};
+  return Object.hasOwn(value, key) ? { ...value, [key]: emptied(Reflect.get(value, key), inner) } : value;
 }
 
 /** The error for an answer that no retry repairs. `where` names the place, never the value. */
@@ -33,7 +49,7 @@ function isNew(issue: Issue, value: unknown): boolean {
     (inner, key) => (isObject(inner) ? Reflect.get(inner, key) : undefined),
     value,
   );
-  // The schemas refuse a whole number that JavaScript rounds. A result can hold one, and it was paid for.
+  // The schemas refuse a whole number that JavaScript rounds. A tag can hold one.
   if (Number.isInteger(found) && !Number.isSafeInteger(found)) return true;
   // A list of one word is the mark of a form, such as the `type` of an event.
   if (typeof found === "string" && closedList(issue).length > 1) return true;

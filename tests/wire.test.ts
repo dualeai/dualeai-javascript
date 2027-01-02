@@ -7,7 +7,7 @@ import {
   bridgeBridgeTaskStoppedResponseSchema as stoppedSchema,
 } from "../dist/models/bridge.zod.js";
 import { problemDetailsSchema } from "../dist/models/problem-details.zod.js";
-import { readWire } from "../dist/wire.js";
+import { readWire, readWireAround } from "../dist/wire.js";
 
 const timestamp = "2026-12-27T10:00:00.123456Z";
 const completed = (data: unknown) => ({
@@ -36,7 +36,9 @@ describe("what an answer has that this version does not know", () => {
   it("keeps a new word of a closed list, beside an unknown field", () => {
     const stopped = { type: "task.stopped", timestamp, cause: "administrator", reason: "Closed", later: 1 };
     assert.deepEqual(readWire(stoppedSchema, stopped, "task.stopped"), stopped);
-    const problem = { title: "t", status: 500, detail: "d", error_code: "NEW_CODE", error_category: "network" };
+    const known = { title: "t", status: 500, detail: "d", error_code: "NEW_CODE", error_category: "network" };
+    // JavaScript rounds such a number, which the schemas refuse wherever it stands.
+    const problem = { ...known, later: { ids: [2 ** 60] } };
     assert.deepEqual(readWire(problemDetailsSchema, problem, "a refusal"), problem);
   });
 
@@ -57,16 +59,24 @@ describe("what an answer has that this version does not know", () => {
 });
 
 describe("the result of a customer", () => {
+  const read = (data: unknown) =>
+    readWireAround(completedSchema, { ...completed(data), later: 1 }, "task.completed", ["result", "validated_data"]);
+
   it("comes back whole: any key, any number of JSON, in ordinary objects", () => {
     const text =
       '{"later":null,"type":"x","avogadro":6.02214076e23,"rows":[{"id":12345678901234567890}],"__proto__":{"a":1}}';
-    const data: unknown = JSON.parse(text);
-    const read = readWire(completedSchema, { ...completed(data), later: 1 }, "task.completed");
-    assert.deepEqual(read.result.validated_data, JSON.parse(text));
-    const plain = readWire(completedSchema, completed({ a: 1 }), "task.completed");
-    for (const { result } of [read, plain]) {
-      assert.equal(Object.getPrototypeOf(result.validated_data), Object.prototype);
-    }
+    const { validated_data } = read(JSON.parse(text)).result;
+    assert.deepEqual(validated_data, JSON.parse(text));
+    assert.equal(Object.getPrototypeOf(validated_data), Object.prototype);
+  });
+
+  it("is refused when it is no object, with what stands around it", () => {
+    for (const wrong of [5, "a", [1], undefined]) assert.throws(() => read(wrong), /\.result\.validated_data\b/);
+    const around = { ...completed({ a: 1 }), timestamp: 5 };
+    assert.throws(
+      () => readWireAround(completedSchema, around, "task.completed", ["result", "validated_data"]),
+      /\.timestamp\b/,
+    );
   });
 });
 

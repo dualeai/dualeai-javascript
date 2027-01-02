@@ -522,12 +522,12 @@ describe("the Tools without an Agent", () => {
     sdk.tool(lookup, ({ sku }, { startedBy, taskId }) => {
       starters.push(startedBy.id);
       taskIds.push(taskId);
-      return { sku, at: new Date(0) };
+      return { sku, at: new Date(0), places: [undefined] };
     });
     // A model writes JSON, which has no such field.
     const input = { sku: "sku-1", count: undefined };
-    const answer = await sdk.callTool<{ at: string }>("lookup_stock", input);
-    assert.equal(answer.at, "1970-01-01T00:00:00.000Z");
+    const answer = await sdk.callTool<{ sku: string; at: string; places: null[] }>("lookup_stock", input);
+    assert.deepEqual(answer, { sku: "sku-1", at: "1970-01-01T00:00:00.000Z", places: [null] });
     const startedBy = { id: "user:00000000-0000-4000-8000-000000000001" };
     await sdk.callTool("lookup_stock", input, { startedBy });
     await sdk.callTool("lookup_stock", input, { taskId: "order-1042" });

@@ -4,6 +4,7 @@
 import { DualeAIAuthError } from "./exceptions.js";
 import { abortable, answerError, parseJson, problemOf, settlesWithin } from "./events/client.js";
 import { challenge, fromHex, platformFetch, refusedOutside } from "./events/http-transport.js";
+import type { ServiceKeys } from "./events/http-transport.js";
 import { platformTokenPlatformTokenIssueResponseSchema } from "./models/platform-token.zod.js";
 import { onWorkers } from "./runtime.js";
 import type { Logger, SignInCredential, SignInOptions } from "./types.js";
@@ -24,6 +25,8 @@ export interface CredentialProvider {
   get(signal: AbortSignal): Promise<PlatformToken>;
   /** Forgets a token that a service refused. False when no other one is to be expected. */
   refused(pskId: string): boolean;
+  /** The keys of the services, for every SDK object that shares the token. */
+  keys(): ServiceKeys;
 }
 
 /** Two tries that nothing asks for, a renewal before the end or one after a refusal, are at least this far apart. */
@@ -39,7 +42,10 @@ interface Held {
   readonly renewAt: number;
   readonly endsAt: number;
 }
-/** The platform token of one service token or person. It is made of plain values: no timer renews it, a call does. */
+/**
+ * The platform token of one service token or person, and the keys of the services that its requests used. No timer renews
+ * them, a call does.
+ */
 interface Shelf {
   held: Held | undefined;
   /** The one that goes on, for every call that needs it. */
@@ -48,9 +54,11 @@ interface Shelf {
   renewalPausedUntil: number;
   /** No new token for a refused one until then. */
   refusalPausedUntil: number;
+  /** By token: a refusal forgets the key too, which the SDK objects of another token must not pay for. */
+  readonly keys: ServiceKeys;
 }
 function emptyShelf(): Shelf {
-  return { held: undefined, exchange: undefined, renewalPausedUntil: 0, refusalPausedUntil: 0 };
+  return { held: undefined, exchange: undefined, renewalPausedUntil: 0, refusalPausedUntil: 0, keys: new Map() };
 }
 
 /** For all the SDK objects of the process: a server can make one for each request. Found by address and whole token. */
@@ -163,6 +171,7 @@ function provider(
       shelf.held = undefined;
       return true;
     },
+    keys: () => shelfOf().keys,
   };
 }
 

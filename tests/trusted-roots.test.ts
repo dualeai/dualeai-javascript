@@ -315,3 +315,20 @@ test("a roots file needs a file system, which a page lacks", async () => {
   const { stdout } = await promisify(execFile)(process.execPath, args, { cwd: new URL("..", import.meta.url) });
   assert.equal(stdout, 'ConfigurationError "trustedRootsFile" names a file, and this runtime has no file system.\n');
 });
+
+test("the encryption starts where the runtime lacks fromBase64(), as Node 24, and Buffer too, as an older browser", async () => {
+  for (const names of [["Uint8Array.fromBase64"], ["Uint8Array.fromBase64", "globalThis.Buffer"]]) {
+    // In a process of its own: the encryption starts once, and here it already runs.
+    const script = `
+      // Node needs Buffer to load its own fetch, which a browser has without it.
+      void Response;
+      ${names.map((name) => `delete ${name};`).join(" ")}
+      // Its first request leaves once the encryption runs.
+      globalThis.fetch = () => process.exit(console.log("sent"));
+      const { createSdk } = await import("dualeai");
+      await createSdk({ token: "dualeai_test" }).libraries.list().catch((error) => console.log(error.message));`;
+    const args = "Bun" in globalThis ? ["-e", script] : ["--input-type=module", "-e", script];
+    const { stdout } = await promisify(execFile)(process.execPath, args, { cwd: new URL("..", import.meta.url) });
+    assert.equal(stdout, "sent\n", `without ${names.join(" and ")}`);
+  }
+});

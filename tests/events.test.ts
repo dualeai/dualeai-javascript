@@ -536,6 +536,13 @@ describe("the events of a Task", () => {
     assert(!`${error.message}${error.stack ?? ""}`.includes("secret"));
   });
 
+  it("give the data of a result whole, however deep it is", async () => {
+    const data = `${'{"a":['.repeat(2_000)}1${"]}".repeat(2_000)}`;
+    const result = { completion: null, validated_data: JSON.parse(data) as unknown };
+    const [end] = await read(sdk([connection(block("9:1", { ...last, result })).answer]).context);
+    assert.equal(JSON.stringify(end?.["result"]), JSON.stringify(result));
+  });
+
   it("stop by the signal, which closes the connection at once and leaves no timer and no listener", async () => {
     const reason = { any: "value" };
     const controller = new AbortController();

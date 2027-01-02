@@ -6,7 +6,7 @@ import type { HpkeClientConfiguration, HpkeErrorEvent, HpkeKeyLease } from "#hpk
 import type { Config } from "../config.js";
 import { BusinessError, DualeAIConnectionError, DualeAIError } from "../exceptions.js";
 import type { PlatformToken } from "../platform-token.js";
-import { isPage, onWorkers, webSocketWith } from "../runtime.js";
+import { isPage, nextTurn, onWorkers, webSocketWith } from "../runtime.js";
 import { keyRefusal } from "../trusted-roots.js";
 import type { TrustedRoots } from "../trusted-roots.js";
 import type { JsonValue } from "../types.js";
@@ -39,10 +39,12 @@ export interface Trust {
   readonly roots: TrustedRoots;
 }
 
-/** The public key of one service, while its record allows. */
-interface ServiceKey {
-  readonly source: HpkeEndpoint;
-  lease: HpkeKeyLease | undefined;
+/** The public keys of the services that arrived, each while its record allows, by `keyName()`. */
+export type ServiceKeys = Map<string, { readonly source: HpkeEndpoint; readonly lease: HpkeKeyLease }>;
+
+/** Another SDK object can trust other roots. */
+function keyName(service: Service, { endpoint, roots }: Trust): string {
+  return JSON.stringify([endpoint, service, roots.fingerprints]);
 }
 
 /** The transport of the network, with what only a host uses. */
@@ -58,24 +60,32 @@ interface Opening {
 }
 
 export function httpTransport(config: Pick<Config, "trust" | "agentId" | "credentials">): HttpTransport {
-  const keys = new Map<Service, ServiceKey>();
+  /** The keys on their way, for this SDK object alone: `close()` ends their requests. */
+  const coming = new Map<Service, HpkeEndpoint>();
 
-  async function keyOf(service: Service, { endpoint, roots }: Trust, signal: AbortSignal): Promise<ServiceKey> {
-    let key = keys.get(service);
+  async function keyOf(service: Service, trust: Trust, signal: AbortSignal): Promise<HpkeEndpoint> {
+    const keys = config.credentials.keys();
+    const name = keyName(service, trust);
+    const known = keys.get(name);
+    if (known?.lease.valid()) return known.source;
+    let source = coming.get(service);
     // On Workers, a request cannot wait for the connection of another request: only a key that arrived is shared.
-    if (key === undefined || (onWorkers() && key.lease?.valid() !== true)) {
-      const url = `${endpoint}/${service}/v1/hpke`;
+    if (source === undefined || onWorkers()) {
       const webSocket = webSocketWith({ "user-agent": USER_AGENT });
-      const source = new HpkeEndpoint(url, {
-        trustedRoots: [roots.text],
+      source = new HpkeEndpoint(`${trust.endpoint}/${service}/v1/hpke`, {
+        trustedRoots: [trust.roots.text],
         fetch: endpointFetch,
         ...(webSocket !== undefined && { webSocket }),
       });
-      key = { source, lease: undefined };
-      keys.set(service, key);
+      coming.set(service, source);
     }
-    key.lease = await key.source.getKey(signal);
-    return key;
+    const lease = await source.getKey(signal);
+    // Once, and never one that `close()` closed: no other SDK object could use it.
+    if (coming.get(service) === source) {
+      coming.delete(service);
+      keys.set(name, { source, lease });
+    }
+    return source;
   }
 
   const doorOf = (service: Service, trust: Trust, signal: AbortSignal) =>
@@ -92,10 +102,11 @@ export function httpTransport(config: Pick<Config, "trust" | "agentId" | "creden
     const trust = await config.trust();
     try {
       for (let last = false; ; last = true) {
-        const [token, key] = await doorOf(service, trust, signal);
+        const [token, source] = await doorOf(service, trust, signal);
+        await ownTurn();
         // One for each call: the credential is a value of the call, so a renewal never disturbs an open stream.
         const client = {
-          endpoint: key.source,
+          endpoint: source,
           psk: new TextEncoder().encode(token.psk),
           pskId: fromHex(token.pskId),
         };
@@ -107,7 +118,8 @@ export function httpTransport(config: Pick<Config, "trust" | "agentId" | "creden
         } catch (error) {
           if (last || !isUnopened(error)) throw error;
           // Another call may have replaced each of them already.
-          if (keys.get(service) === key) keys.delete(service);
+          const [keys, name] = [config.credentials.keys(), keyName(service, trust)];
+          if (keys.get(name)?.source === source) keys.delete(name);
           config.credentials.refused(token.pskId);
         }
       }
@@ -161,9 +173,24 @@ export function httpTransport(config: Pick<Config, "trust" | "agentId" | "creden
       }
     },
     close() {
-      for (const { source } of keys.values()) source.close();
+      for (const source of coming.values()) source.close();
+      coming.clear();
     },
   };
+}
+
+/** Ends with the turn of the last call that asked for one. */
+let turns: Promise<void> = Promise.resolve();
+/**
+ * To encrypt a request holds the thread. The calls of one moment take turns, so that each request leaves before the next
+ * one is encrypted, and the process does its other work in between.
+ */
+function ownTurn(): Promise<void> {
+  // On Workers, a request cannot wait for another request. A page in the background has one timer a second.
+  if (onWorkers() || isPage()) return Promise.resolve();
+  const mine = turns;
+  turns = mine.then(() => new Promise(nextTurn));
+  return mine;
 }
 
 // Requests

@@ -93,8 +93,8 @@ function inThread(facts: ExchangeFacts): StartExchange {
 
 function started(): Thread {
   try {
-    // The process gives its own copy of the encryption: the package holds it once.
-    const started: Thread = { worker: startThread(text, { wasm }), failure: undefined };
+    // The text of the thread holds no WebAssembly, so that the package holds it once.
+    const started: Thread = { worker: startThread(text, { wasm: wasm() }), failure: undefined };
     started.worker.on("error", (error) => {
       started.failure = error;
     });

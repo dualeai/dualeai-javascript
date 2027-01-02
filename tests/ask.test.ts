@@ -175,7 +175,8 @@ test("the files come first, then the Tools, then the Task, which names the files
   await using host = quickSdk(platform, {});
   declareTool(host);
 
-  await host.ask("How many units?", { files: [{ data, filename: "stock.txt", description: "Counted today" }] });
+  const files = [{ data, filename: "stock.txt", description: "Counted today" }];
+  await host.ask("How many units?", { taskId: "stock-count-1", files });
   assert.deepEqual([...steps], ["files", "Tools", "Task"]);
   assert.deepEqual(handedOver()[0]?.["attachments"], [
     { key: DOCUMENT, filename: "stock.txt", description: "Counted today" },

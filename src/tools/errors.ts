@@ -19,8 +19,10 @@ function describe(error: unknown): string {
 
 /** What the model reads of a failure: the name and the message. Never the cause nor the stack, which can hold secrets. */
 export function formatToolError(error: unknown): string {
-  // Cut by characters: half of an emoji would make the platform refuse the whole answer.
-  const characters = Array.from(describe(error).toWellFormed());
+  // Cut by characters: half of an emoji would make the platform refuse the whole answer. Each takes two units at most, and
+  // the rest of a long text, such as a whole page, is not read.
+  const start = describe(error).slice(0, 2 * LONGEST + 2);
+  const characters = Array.from(start.toWellFormed());
   return characters.length > LONGEST ? `${characters.slice(0, LONGEST - 1).join("")}…` : characters.join("");
 }
 
@@ -28,11 +30,12 @@ export function formatToolError(error: unknown): string {
 export function errorInLine(error: unknown): string {
   return inLine(describe(error));
 }
+/**
+ * One line, without its last full stop. `\s+` reads a run of spaces once. `\s*\n\s*` would read it again from each of its
+ * spaces, and a long run then holds the process.
+ */
 export function inLine(text: string): string {
-  return text
-    .replaceAll(/\s*[\r\n]\s*/g, " ")
-    .trim()
-    .replace(/\.$/, "");
+  return text.trim().replaceAll(/\s+/g, " ").replace(/\.$/, "");
 }
 
 /** Whether it is a `TryAnotherHost`. By its name, which holds when two copies of this package are in one process. */

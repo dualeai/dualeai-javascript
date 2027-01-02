@@ -1,5 +1,7 @@
 # Duale AI JavaScript SDK
 
+[![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/dualeai/dualeai-javascript?utm_source=badge)
+
 [Duale AI](https://duale.ai) lets companies delegate work to AI. With `dualeai`, you delegate a Task from JavaScript or TypeScript in one call, and get back a result that is checked against your schema and has its type.
 
 A Task is one request, with its own ID, objective, deadline, and result. An Agent of Duale AI does the work:

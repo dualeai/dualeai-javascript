@@ -67,7 +67,8 @@ export async function handOver(
   checkRequest(request(undefined));
 
   const { context, tools } = shared;
-  const attachments = files === undefined ? undefined : await attachFiles(context, taskId, files, signal);
+  const task = { taskId, isNew: options?.taskId === undefined };
+  const attachments = files === undefined ? undefined : await attachFiles(context, task, files, signal);
   const hosted = await tools.host(taskId, signal).catch((error: unknown) => {
     signal?.throwIfAborted();
     // Several calls can wait for the same Tools: each caller learns its own Task.
@@ -208,7 +209,7 @@ export function agentResponse<T>(shared: Shared, taskId: string, reader: ResultR
     async *streamText(options) {
       const signal = signalOf("streamText()", options);
       if (!reader.isText) throw new TypeError("This Task gives data, not text: call result().");
-      const { end, shown } = yield* textSteps(context, taskId, signal);
+      const { end, shown } = yield* textSteps(context, taskId, signal, 0);
       const text = String(await reader.read(completed(end, taskId), taskId));
       if (text !== shown) yield text;
     },

@@ -1,0 +1,61 @@
+name: CodSpeed
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  # CodSpeed starts this to measure a commit that has no benchmark yet. It does not replace the push above: a pull
+  # request is compared with the last measured commit of its base branch.
+  workflow_dispatch:
+
+# Deny by default, as in test.yml.
+permissions: {}
+
+env:
+  # main never restores what another branch saved.
+  CACHE_SCOPE: ${{ github.ref == 'refs/heads/main' && 'main' || 'develop' }}
+
+concurrency:
+  group: codspeed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmarks:
+    name: benchmarks
+    # A pin: figures of another system or architecture cannot be compared with the earlier ones.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read # For actions/checkout.
+      # CodSpeed then needs no secret. For this job alone: a token can name any service.
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-bun
+        with:
+          version: "1.5.x"
+          cache-scope: ${{ env.CACHE_SCOPE }}
+
+      # CodSpeed measures V8, and not the engine of Bun. One version: two would write over the same benchmarks.
+      - uses: ./.github/actions/setup-node
+        with:
+          version: "26"
+          cache-scope: ${{ env.CACHE_SCOPE }}
+
+      - run: make install
+
+      - run: make build
+
+      - uses: CodSpeedHQ/action@01e9a8a1ba73bc29137fe35fcee980e6c565fe16 # v5.8.3
+        env:
+          # V8 reserves 8 GiB in one piece for each memory of WebAssembly, which the simulator of CodSpeed does not always
+          # have on arm64. With this flag it reserves less.
+          NODE_OPTIONS: --disable-wasm-trap-handler
+        with:
+          mode: simulation,memory
+          run: make test-bench
