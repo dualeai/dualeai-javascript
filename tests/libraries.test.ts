@@ -10,7 +10,8 @@ const DOCUMENT = "376dbee0-d70a-52e4-a801-d9dd72a5a083";
 const ROOT = "/v1/hpke/tenants/acme";
 
 // The names of the customer, in every form that a tool could be tempted to change.
-const TAGS = { customer_ref: "A-1", camelCase: true, "With Spaces": 2.5, created_at: "mine" };
+// JavaScript does not hold every whole number as large as the last one.
+const TAGS = { customer_ref: "A-1", camelCase: true, "With Spaces": 2.5, created_at: "mine", serial: 2 ** 60 };
 
 const LIBRARY_SENT = {
   id: LIBRARY,

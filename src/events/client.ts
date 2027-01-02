@@ -13,7 +13,7 @@ import type { BridgeSSEEvent, BridgeTaskErrorResponse } from "../models/bridge.t
 import { bridgeBridgeSSEEventSchema } from "../models/bridge.zod.js";
 import type { ProblemDetails as ProblemDetailsWire } from "../models/problem-details.types.js";
 import { problemDetailsSchema } from "../models/problem-details.zod.js";
-import { readWire, unreadable } from "../wire.js";
+import { readWire, readWireAround, unreadable } from "../wire.js";
 import { encryptionRefusal } from "./http-transport.js";
 import { lost, SEND_LESS, tasksPath } from "./transport.js";
 import type { OutgoingRequest, Service, Target } from "./transport.js";
@@ -112,6 +112,9 @@ export async function attempt<T>(
     const seconds = error.problemDetails?.retryAfterSeconds ?? null;
     const asked = seconds !== null ? seconds * 1_000 : error.code === TOO_MANY_REQUESTS ? timing.crowdedWaitMs : 0;
     if (asked > LONGEST_WAIT_MS) throw error;
+    // TODO: after the first connection that was cut, wait nothing. A place that freezes the process between two requests,
+    // such as AWS Lambda, forgets its connections, and only the next request finds out: it then waits for a service that
+    // works. The documentation promises at least 1 s between two tries, so it must change at the same time.
     // The random part spreads the calls that failed together.
     const usual = Math.min(timing.firstWaitMs * 2 ** (failures - 1), timing.lastWaitMs);
     const ms = Math.max(asked, usual) + Math.random() * timing.firstWaitMs;
@@ -160,12 +163,14 @@ export function followTask(
       for (const block of blocks) {
         // This one opens the stream. Any other, an event or a sign of life, says that the connection works.
         if (!block.startsWith("retry:")) once.progress();
-        lastEventId = fieldOf(block, "id") ?? lastEventId;
-        const type = fieldOf(block, "event") ?? "";
+        const lines = block.split("\n");
+        lastEventId = fieldOf(lines, "id") ?? lastEventId;
+        const type = fieldOf(lines, "event") ?? "";
         const schema = EVENTS.find((one) => one.shape.type.value === type);
         // A sign of life, or an event of a later version.
         if (schema === undefined) continue;
-        const event = readWire<TaskEvent>(schema, parseJson(fieldOf(block, "data") ?? "", type), type);
+        const json = parseJson(fieldOf(lines, "data") ?? "", type);
+        const event = readWireAround<TaskEvent>(schema, json, type, ["result", "validated_data"]);
         if (!isTaskEnd(event)) {
           onEvent(event);
           continue;
@@ -182,8 +187,8 @@ export function followTask(
 }
 
 /** One field of a block of server-sent events. The encryption ends each line with "\n" alone. */
-function fieldOf(block: string, name: "id" | "event" | "data"): string | undefined {
-  const line = block.split("\n").find((line) => line.startsWith(`${name}:`));
+function fieldOf(lines: readonly string[], name: "id" | "event" | "data"): string | undefined {
+  const line = lines.find((line) => line.startsWith(`${name}:`));
   return line?.slice(name.length + 1).trim();
 }
 

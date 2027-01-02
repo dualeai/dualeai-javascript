@@ -22,7 +22,7 @@ import type { CredentialProvider } from "../platform-token.js";
 import { machineName, nodeCrypto } from "../runtime.js";
 import { startEncryption } from "../trusted-roots.js";
 import type { Logger } from "../types.js";
-import { readWire } from "../wire.js";
+import { readWireAround } from "../wire.js";
 import { Connection, jsonBytes, PIECE_BYTES } from "./connection.js";
 import { packError, runKey } from "./port.js";
 import type { Port, ToExchange, ToFunctions, Wanted } from "./port.js";
@@ -484,7 +484,8 @@ class Exchange {
       const schema = INSTRUCTIONS.find((one) => one.shape.type.value === json.type);
       // A message of a later version.
       if (schema === undefined) return;
-      instruction = readWire<ToolHostInstruction>(schema, json, `"${String(json.type)}"`);
+      // Only an offer has an `input`: the arguments of its call.
+      instruction = readWireAround<ToolHostInstruction>(schema, json, `"${String(json.type)}"`, ["input"]);
     } catch (error) {
       // An offer that nobody confirms goes to another host.
       if (error instanceof DualeAIError) this.#log.error(error.message);
