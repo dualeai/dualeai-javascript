@@ -12,7 +12,7 @@ $ make lint        # fix lint findings, then format
 ```
 
 Everything runs on Bun, except `make upgrade`, where npm writes the lock, and
-`make test-func-node` and `make test-package-node`, which test on Node.
+`make test-func-node`, `make test-package-node` and `make test-bench`, which run on Node.
 
 Run `make lint` and `make test-static` before a commit. CI runs the static checks once,
 and the tests on every supported version of Node and Bun; `make lint` rewrites files and

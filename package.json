@@ -57,6 +57,7 @@
     "access": "public"
   },
   "devDependencies": {
+    "@codspeed/tinybench-plugin": "6.1.1",
     "@dualeai/hpke-http": "^6.0",
     "@eslint/js": "10.0.1",
     "@types/node": "24.19.5",
@@ -67,6 +68,7 @@
     "eslint": "10.17.0",
     "knip": "6.59.0",
     "prettier": "3.10.3",
+    "tinybench": "6.2.7",
     "typescript": "6.0.3",
     "typescript-eslint": "8.77.0",
     "valibot": "1.6.0",

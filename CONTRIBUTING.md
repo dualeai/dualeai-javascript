@@ -57,6 +57,12 @@ trusts by default. Maintainers write it with `make sync-roots`.
 rule for the repository. A local suppression is acceptable only when its comment says
 why the rule does not apply.
 
+## Benchmarks
+
+`make build test-bench` runs the CodSpeed benchmarks, on Node. A correctness assertion
+belongs in the normal suite; a benchmark measures a supported operation and must not
+replace that assertion.
+
 ## Cutting a release
 
 A GitHub Release publishes. `git push --tags` does not. The release workflow builds one
