@@ -69,7 +69,7 @@
     "knip": "6.59.0",
     "prettier": "3.10.3",
     "tinybench": "6.2.7",
-    "typescript": "6.0.3",
+    "typescript": "7.1.2",
     "typescript-eslint": "8.77.0",
     "valibot": "1.6.0",
     "ws": "8.23.4"
